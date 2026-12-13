@@ -7,17 +7,17 @@ require (
 	github.com/kamalshkeir/argon v1.0.1
 	github.com/kamalshkeir/kinput v0.1.0
 	github.com/kamalshkeir/kmap v1.1.8
-	github.com/kamalshkeir/ksmux v0.9.9
+	github.com/kamalshkeir/ksmux v1.0.0
 	github.com/kamalshkeir/kstrct v1.9.23
 	github.com/kamalshkeir/lg v0.1.4
 	github.com/kamalshkeir/ulid v1.0.0
 )
 
 require (
-	golang.org/x/crypto v0.58.0 // indirect
-	golang.org/x/net v0.62.0 // indirect
-	golang.org/x/sys v0.49.0 // indirect
-	golang.org/x/term v0.47.0 // indirect
-	golang.org/x/text v0.43.0 // indirect
+	golang.org/x/crypto v0.61.0 // indirect
+	golang.org/x/net v0.65.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
+	golang.org/x/term v0.49.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 )

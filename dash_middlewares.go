@@ -17,7 +17,9 @@ var Auth = func(handler ksmux.Handler) ksmux.Handler {
 		session, err := c.GetCookie("session")
 		if err != nil || session == "" {
 			// NOT AUTHENTICATED
-			c.DeleteCookie("session")
+			if err == nil {
+				c.DeleteCookie("session")
+			}
 			handler(c)
 			return
 		}
@@ -42,10 +44,13 @@ var Auth = func(handler ksmux.Handler) ksmux.Handler {
 
 var Admin = func(handler ksmux.Handler) ksmux.Handler {
 	return func(c *ksmux.Context) {
+		c.SetHeader("Cache-Control", "no-store")
 		session, err := c.GetCookie("session")
 		if err != nil || session == "" {
 			// NOT AUTHENTICATED
-			c.DeleteCookie("session")
+			if err == nil {
+				c.DeleteCookie("session")
+			}
 			c.Status(http.StatusTemporaryRedirect).Redirect(adminPathNameGroup + "/login")
 			return
 		}

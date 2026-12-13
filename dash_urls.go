@@ -65,7 +65,7 @@ func initAdminUrlPatterns(withReqCounter bool, r *ksmux.Router) {
 	adminGroup := r.Group(adminPathNameGroup)
 	adminGroup.Get("/", Admin(DashView))
 	adminGroup.Get("/login", Auth(LoginView))
-	adminGroup.Post("/login", Auth(LoginPOSTView))
+	adminGroup.Post("/login", LoginPOSTView)
 	adminGroup.Get("/logout", LogoutView)
 	adminGroup.Get("/tables", Admin(TablesView))
 	adminGroup.Get("/tables/list", Admin(TablesListView))
