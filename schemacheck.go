@@ -764,21 +764,79 @@ func CompareModelWithDB(schema ModelSchema, db *DatabaseEntity, reverseFK ...map
 		}
 	}
 
-	// 7. Detect Index Diffs on existing columns
+	// 7. Detect Index Diffs on existing columns (single-column, mindex, uindex)
 	existingIndexes := getExistingIndexes(db.Conn, schema.TableName, db.Dialect)
 	indexedColumns := getIndexedColumns(db.Conn, schema.TableName, db.Dialect)
-	for colName, col := range schema.Columns {
+	emittedIndexes := make(map[string]bool, len(existingIndexes))
+	for _, idx := range existingIndexes {
+		emittedIndexes[strings.ToLower(idx)] = true
+	}
+
+	colNames := make([]string, 0, len(schema.Columns))
+	for colName := range schema.Columns {
+		colNames = append(colNames, colName)
+	}
+	sort.Strings(colNames)
+
+	for _, colName := range colNames {
+		col := schema.Columns[colName]
 		// Only check if column already exists in DB (not freshly added)
 		if _, existsInDB := dbCols[colName]; existsInDB {
 			if col.Index != "" {
 				expectedIdxName := fmt.Sprintf("idx_%s_%s", schema.TableName, colName)
-				if !containsString(existingIndexes, expectedIdxName) && !indexedColumns[colName] {
+				if !emittedIndexes[strings.ToLower(expectedIdxName)] && !indexedColumns[colName] {
 					idxSQL := generateIndexSQL(schema.TableName, colName, col.Index, db.Dialect)
 					if idxSQL != "" {
 						diff.AddedIndexes = append(diff.AddedIndexes, idxSQL)
 						addIndexSQL = append(addIndexSQL, idxSQL)
+						emittedIndexes[strings.ToLower(expectedIdxName)] = true
 					}
 				}
+			}
+		}
+	}
+
+	// 7b. Detect missing multi-column indexes (mindex)
+	if len(schema.MIndexes) > 0 {
+		mKeys := make([]string, 0, len(schema.MIndexes))
+		for colName := range schema.MIndexes {
+			mKeys = append(mKeys, colName)
+		}
+		sort.Strings(mKeys)
+		for _, colName := range mKeys {
+			tagValue := schema.MIndexes[colName]
+			cleanCol := strings.TrimSpace(strings.ReplaceAll(colName, "DESC", ""))
+			expectedIdxName := fmt.Sprintf("idx_%s_%s", schema.TableName, cleanCol)
+			if emittedIndexes[strings.ToLower(expectedIdxName)] {
+				continue
+			}
+			idxSQL := generateMultiIndexSQL(schema.TableName, colName, tagValue)
+			if idxSQL != "" {
+				diff.AddedIndexes = append(diff.AddedIndexes, idxSQL)
+				addIndexSQL = append(addIndexSQL, idxSQL)
+				emittedIndexes[strings.ToLower(expectedIdxName)] = true
+			}
+		}
+	}
+
+	// 7c. Detect missing multi-column unique indexes (uindex)
+	if len(schema.UIndexes) > 0 {
+		uKeys := make([]string, 0, len(schema.UIndexes))
+		for colName := range schema.UIndexes {
+			uKeys = append(uKeys, colName)
+		}
+		sort.Strings(uKeys)
+		for _, colName := range uKeys {
+			tagValue := schema.UIndexes[colName]
+			expectedIdxName := fmt.Sprintf("idx_%s_%s", schema.TableName, colName)
+			if emittedIndexes[strings.ToLower(expectedIdxName)] {
+				continue
+			}
+			idxSQL := generateUniqueMultiIndexSQL(schema.TableName, colName, tagValue, db.Dialect)
+			if idxSQL != "" {
+				diff.AddedIndexes = append(diff.AddedIndexes, idxSQL)
+				addIndexSQL = append(addIndexSQL, idxSQL)
+				emittedIndexes[strings.ToLower(expectedIdxName)] = true
 			}
 		}
 	}
@@ -833,6 +891,56 @@ func generateIndexSQL(tableName, colName, indexType, dialect string) string {
 	default:
 		return ""
 	}
+}
+
+func generateMultiIndexSQL(tableName, colName, tagValue string) string {
+	cleanCol := strings.TrimSpace(strings.ReplaceAll(colName, "DESC", ""))
+	if cleanCol == "" {
+		return ""
+	}
+	idxName := fmt.Sprintf("idx_%s_%s", tableName, cleanCol)
+
+	seen := map[string]bool{strings.ToLower(cleanCol): true}
+	cols := []string{strings.TrimSpace(colName)}
+	for _, raw := range strings.Split(tagValue, ",") {
+		part := strings.TrimSpace(raw)
+		if part == "" {
+			continue
+		}
+		base := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(part, "DESC", "")))
+		if seen[base] {
+			continue
+		}
+		seen[base] = true
+		cols = append(cols, part)
+	}
+	if len(cols) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("CREATE INDEX %s ON %s (%s);", idxName, tableName, strings.Join(cols, ", "))
+}
+
+func generateUniqueMultiIndexSQL(tableName, colName, tagValue, dialect string) string {
+	if strings.TrimSpace(colName) == "" || strings.TrimSpace(tagValue) == "" {
+		return ""
+	}
+	idxName := fmt.Sprintf("idx_%s_%s", tableName, colName)
+	parts := strings.Split(tagValue, ",")
+	cols := make([]string, 0, len(parts))
+	for _, raw := range parts {
+		part := strings.TrimSpace(raw)
+		if part == "" {
+			continue
+		}
+		if len(part) > 1 && part[0] == 'I' && dialect != MYSQL && dialect != MARIA {
+			part = "LOWER(" + part[1:] + ")"
+		}
+		cols = append(cols, part)
+	}
+	if len(cols) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("CREATE UNIQUE INDEX %s ON %s (%s);", idxName, tableName, strings.Join(cols, ", "))
 }
 
 func buildTriggerRefreshSQL(schema ModelSchema, dialect string, dbCols map[string]string) ([]string, []string) {
