@@ -25,30 +25,19 @@ type tableResult struct {
 	Count     int    `db:"count"`
 }
 
+type tablesViewData struct {
+	Relations map[string][]TableRelation
+	Cards     []TableCard
+}
+
 var TablesView = func(c *ksmux.Context) {
-	allTables := GetAllTables(defaultDB)
-	q := []string{}
-	for _, t := range allTables {
-		q = append(q, "SELECT '"+t+"' AS table_name,COUNT(*) AS count FROM "+t)
-	}
-	query := strings.Join(q, ` UNION ALL `)
-
-	results, err := Select[tableResult]().Database(defaultDB).Query(query)
-	if lg.CheckError(err) {
-		c.Error("something wrong happened")
-		return
-	}
-
 	entities := schemaEntities(defaultDB)
 	summaries := tableSummaries(defaultDB, entities)
 	relations := buildTableRelations(entities)
 
-	c.Html("admin/admin_tables.html", map[string]any{
-		"tables":    allTables,
-		"results":   results,
-		"summaries": summaries,
-		"relations": relations,
-		"cards":     buildTableCards(summaries, relations),
+	c.Html("admin/admin_tables.html", &tablesViewData{
+		Relations: relations,
+		Cards:     buildTableCards(summaries, relations),
 	})
 }
 
@@ -172,6 +161,15 @@ var TableGetAll = func(c *ksmux.Context) {
 	}
 }
 
+type allModelsGetData struct {
+	DbType         string
+	Table          string
+	Pk             string
+	ColumnsOrdered []string
+	Relations      []TableRelation
+	RowCount       int
+}
+
 var AllModelsGet = func(c *ksmux.Context) {
 	model := c.Param("model")
 	if model == "" {
@@ -195,73 +193,25 @@ var AllModelsGet = func(c *ksmux.Context) {
 		}
 	}
 
-	rows, err := Table(model).Database(defaultDB).OrderBy("-" + idString).Limit(paginationPer).Page(1).All()
-	if err != nil {
-		rows, err = Table(model).Database(defaultDB).All()
-		if err != nil {
-			if err != ErrNoData {
-				c.Status(404).Error("Unable to find this model")
-				return
-			}
-		}
+	_, cols := GetAllColumnsTypes(model, defaultDB)
+	if len(cols) == 0 {
+		c.Status(404).Error("Unable to find this model")
+		return
 	}
-	dbCols, cols := GetAllColumnsTypes(model, defaultDB)
-	mmfkeysModels := map[string][]map[string]any{}
-	mmfkeys := map[string][]any{}
-	if t != nil {
-		for _, fkey := range t.Fkeys {
-			spFrom := strings.Split(fkey.FromTableField, ".")
-			if len(spFrom) == 2 {
-				spTo := strings.Split(fkey.ToTableField, ".")
-				if len(spTo) == 2 {
-					q := "select * from " + spTo[0] + " order by " + spTo[1]
-					mm, err := Select[map[string]any]().Query(q)
-					if !lg.CheckError(err) {
-						ress := []any{}
-						for _, res := range mm {
-							ress = append(ress, res[spTo[1]])
-						}
-						if len(ress) > 0 {
-							mmfkeys[spFrom[1]] = ress
-							mmfkeysModels[spFrom[1]] = mm
-							for _, v := range mmfkeysModels[spFrom[1]] {
-								for i, vv := range v {
-									if vvStr, ok := vv.(string); ok {
-										if len(vvStr) > TruncatePer {
-											v[i] = vvStr[:TruncatePer] + "..."
-										}
-									}
-								}
-							}
-						}
-					} else {
-						lg.ErrorC("error:", "q", q, "spTo", spTo)
-					}
-				}
-			}
-		}
-	} else {
+	if t == nil {
 		idString = cols[0]
 	}
 
 	if dbMem != nil {
-		data := map[string]any{
-			"dbType":         dbMem.Dialect,
-			"table":          model,
-			"rows":           rows,
-			"dbcolumns":      dbCols,
-			"pk":             idString,
-			"fkeys":          mmfkeys,
-			"fkeysModels":    mmfkeysModels,
-			"columnsOrdered": cols,
-			"relations":      buildTableRelations(schemaEntities(defaultDB))[model],
-			"rowCount":       countRows(defaultDB, model),
+		data := &allModelsGetData{
+			DbType:         dbMem.Dialect,
+			Table:          model,
+			Pk:             idString,
+			ColumnsOrdered: cols,
+			Relations:      buildTableRelations(schemaEntities(defaultDB))[model],
+			RowCount:       countRows(defaultDB, model),
 		}
-		if t != nil {
-			data["columns"] = t.ModelTypes
-		} else {
-			data["columns"] = dbCols
-		}
+
 		c.Html("admin/admin_single_table.html", data)
 	} else {
 		lg.ErrorC("table not found", "table", model)

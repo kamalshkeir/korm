@@ -26,9 +26,14 @@ var TruncatePer = 50
 
 var termsessions = kmap.New[string, string]()
 
+type logsViewData struct {
+	Metrics SystemMetrics
+	Parsed  []LogEntry
+}
+
 var LogsView = func(c *ksmux.Context) {
-	d := map[string]any{
-		"metrics": GetSystemMetrics(),
+	d := &logsViewData{
+		Metrics: GetSystemMetrics(),
 	}
 	parsed := make([]LogEntry, 0)
 	if v := lg.GetLogs(); v != nil {
@@ -36,23 +41,31 @@ var LogsView = func(c *ksmux.Context) {
 			parsed = append(parsed, parseLogString(vv))
 		}
 	}
-	d["parsed"] = parsed
+	d.Parsed = parsed
 	c.Html("admin/admin_logs.html", d)
 }
 
+type dashViewData struct {
+	WithRequestCounter bool
+	Stats              []StatsFunc
+	Requests           uint64
+	Tables             []TableCard
+	Relations          map[string][]TableRelation
+}
+
 var DashView = func(c *ksmux.Context) {
-	ddd := map[string]any{
-		"withRequestCounter": withRequestCounter,
-		"stats":              GetStats(),
+	ddd := &dashViewData{
+		WithRequestCounter: withRequestCounter,
+		Stats:              GetStats(),
 	}
 	if withRequestCounter {
-		ddd["requests"] = GetTotalRequests()
+		ddd.Requests = GetTotalRequests()
 	}
 
 	entities := schemaEntities(defaultDB)
 	relations := buildTableRelations(entities)
-	ddd["tables"] = buildTableCards(tableSummaries(defaultDB, entities), relations)
-	ddd["relations"] = relations
+	ddd.Tables = buildTableCards(tableSummaries(defaultDB, entities), relations)
+	ddd.Relations = relations
 
 	c.Html("admin/admin_index.html", ddd)
 }
@@ -71,6 +84,11 @@ var TerminalGetView = func(c *ksmux.Context) {
 	c.Html("admin/admin_terminal.html", nil)
 }
 
+type KanbanViewData struct {
+	Board Board
+	Tasks []Task
+}
+
 var KanbanView = func(c *ksmux.Context) {
 	id := c.Param("id")
 	idInt, err := strconv.Atoi(id)
@@ -86,16 +104,20 @@ var KanbanView = func(c *ksmux.Context) {
 
 	tasks, _ := Model[Task]().NoCache().Where("board_id = ?", idInt).OrderBy("position").All()
 
-	c.Html("admin/admin_kanban.html", map[string]any{
-		"Board": board,
-		"Tasks": tasks,
+	c.Html("admin/admin_kanban.html", &KanbanViewData{
+		Board: board,
+		Tasks: tasks,
 	})
+}
+
+type kanbanListViewData struct {
+	Boards []Board
 }
 
 var KanbanListView = func(c *ksmux.Context) {
 	boards, _ := Model[Board]().NoCache().All()
-	c.Html("admin/admin_kanban_list.html", map[string]any{
-		"Boards": boards,
+	c.Html("admin/admin_kanban_list.html", &kanbanListViewData{
+		Boards: boards,
 	})
 }
 
@@ -358,13 +380,7 @@ var OfflineView = func(c *ksmux.Context) {
 
 // GLOBE
 func HandlerAdminGlobeExplorerHtml(c *ksmux.Context) {
-	user, _ := c.GetKey("korm-user")
-
-	c.Html("admin/admin_globe_explorer.html", map[string]any{
-		"User":       user,
-		"admin_path": adminPathNameGroup,
-		"static_url": staticUrl,
-	})
+	c.Html("admin/admin_globe_explorer.html", nil)
 }
 
 func statsNbRecords() string {
@@ -946,8 +962,12 @@ func copyDir(src, dst string) error {
 	return nil
 }
 
+type queryStudioViewData struct {
+	Databases []string
+	DefaultDB string
+}
+
 var QueryStudioView = func(c *ksmux.Context) {
-	user, _ := c.GetKey("korm-user")
 	dbs := make([]string, 0, len(databases))
 	for _, db := range databases {
 		dbs = append(dbs, db.Name)
@@ -956,15 +976,9 @@ var QueryStudioView = func(c *ksmux.Context) {
 		dbs = append(dbs, defaultDB)
 	}
 
-	tbs := GetAllTables(defaultDB)
-
-	c.Html("admin/admin_query.html", map[string]any{
-		"User":       user,
-		"admin_path": adminPathNameGroup,
-		"static_url": staticUrl,
-		"databases":  dbs,
-		"defaultDB":  defaultDB,
-		"tables":     tbs,
+	c.Html("admin/admin_query.html", &queryStudioViewData{
+		Databases: dbs,
+		DefaultDB: defaultDB,
 	})
 }
 

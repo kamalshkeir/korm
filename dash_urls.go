@@ -8,22 +8,31 @@ import (
 	"github.com/kamalshkeir/ksmux"
 )
 
+type kormRenderGlobals struct {
+	Request         *http.Request
+	AdminPath       string
+	StaticUrl       string
+	TraceEnabled    bool
+	TerminalEnabled bool
+	KanbanEnabled   bool
+	GlobeEnabled    bool
+	IsAuthenticated bool
+	User            any
+}
+
 func init() {
 	const kormKeyUser = "korm-user"
-	ksmux.BeforeRenderHtml("korm-user", func(c *ksmux.Context, data *map[string]any) {
-		(*data)["admin_path"] = adminPathNameGroup
-		(*data)["static_url"] = staticUrl
-		(*data)["trace_enabled"] = defaultTracer.enabled
-		(*data)["terminal_enabled"] = terminalUIEnabled
-		(*data)["kanban_enabled"] = kanbanUIEnabled
-		(*data)["globe_enabled"] = withGlobeExplorer
-		user, ok := c.GetKey(kormKeyUser)
-		if ok {
-			(*data)["IsAuthenticated"] = true
-			(*data)["User"] = user
-		} else {
-			(*data)["IsAuthenticated"] = false
-			(*data)["User"] = nil
+	ksmux.BeforeRenderHtml("korm-user", func(c *ksmux.Context, g *kormRenderGlobals) {
+		g.Request = c.Request
+		g.AdminPath = adminPathNameGroup
+		g.StaticUrl = staticUrl
+		g.TraceEnabled = defaultTracer.enabled
+		g.TerminalEnabled = terminalUIEnabled
+		g.KanbanEnabled = kanbanUIEnabled
+		g.GlobeEnabled = withGlobeExplorer
+		if user, ok := c.GetKey(kormKeyUser); ok {
+			g.IsAuthenticated = true
+			g.User = user
 		}
 	})
 

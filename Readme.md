@@ -605,11 +605,12 @@ func main() {
 	//serverBus.App.LocalStatics("assets/mystatic","myassets") // will be available at /myassets/*
 	//serverBus.App.LocalTemplates("assets/templates") // will make them available to use with c.Html
 
+	
 	// serve HTML 
 	// serverBus.App.Get("/",func(c *ksmux.Context) {
-	// 	c.Html("index.html", map[string]any{
-	// 		"data": data,
-	// 	})
+	// 	c.Html("index.html", &indexData{
+	//     Data: data,
+	//. })
 	// })
 	serverBus.Run()
 	// OR run https if you have certificates
