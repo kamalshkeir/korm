@@ -108,6 +108,10 @@ func (sl *Selector[T]) Channel(ch T) *Selector[T] {
 }
 
 func (sl *Selector[T]) Query(statement string, args ...any) ([]T, error) {
+	return sl.query(statement, false, args...)
+}
+
+func (sl *Selector[T]) query(statement string, single bool, args ...any) ([]T, error) {
 	if sl == nil || sl.dest == nil {
 		return nil, errors.New("selector or destination is nil")
 	}
@@ -124,12 +128,16 @@ func (sl *Selector[T]) Query(statement string, args ...any) ([]T, error) {
 	}
 
 	typ := fmt.Sprintf("%T", *new(T))
-	ref := reflect.ValueOf(*new(T))
 
 	var stt string
 	if useCache && !sl.nocache {
-		// Include database name and type in cache key to prevent cross-database and cross-type cache collisions
-		stt = sl.db.Name + "::" + typ + "::" + statement + fmt.Sprint(args...)
+		// Include database name and type in cache key to prevent cross-database and cross-type cache collisions.
+		// Prefix with "one::" for single-row queries so One() never truncates cached results for Query().
+		if single {
+			stt = "one::" + sl.db.Name + "::" + typ + "::" + statement + fmt.Sprint(args...)
+		} else {
+			stt = sl.db.Name + "::" + typ + "::" + statement + fmt.Sprint(args...)
+		}
 		if v, ok := cacheQ.Get(stt); ok {
 			if cached, ok := v.([]T); ok {
 				if len(*sl.dest) == 0 {
@@ -166,262 +174,9 @@ func (sl *Selector[T]) Query(statement string, args ...any) ([]T, error) {
 	if err != nil {
 		return nil, err
 	}
-	columns, err := rows.Columns()
+	isChan, err := sl.scanRows(rows, single)
 	if err != nil {
 		return nil, err
-	}
-	isMap, isChan, isStrct, isArith, isPtr := false, false, false, false, false
-	if typ[0] == '*' {
-		isPtr = true
-		typ = typ[1:]
-	}
-	isNested := sl.nested
-	if len(*sl.dest) == 1 || len(typ) >= 4 && typ[:4] == "chan" {
-		isChan = true
-		if strings.Contains(typ, "map[string]") {
-			isMap = true
-		}
-	}
-	if typ[:3] == "map" {
-		isMap = true
-	} else if isNested || strings.Contains(typ, ".") || ref.Kind() == reflect.Struct || (ref.Kind() == reflect.Chan && ref.Type().Elem().Kind() == reflect.Struct) {
-		if strings.HasSuffix(typ, "Time") {
-			isArith = true
-		} else {
-			isStrct = true
-		}
-	} else {
-		isArith = true
-	}
-	var (
-		columns_ptr_to_values = make([]any, len(columns))
-		kv                    = make([]kstrct.KV, len(columns))
-		temp                  = new(T)
-		lastData              []kstrct.KV
-	)
-	index := 0
-	defer rows.Close()
-loop:
-	for rows.Next() {
-		for i := range kv {
-			kv[i].Key = columns[i]
-			columns_ptr_to_values[i] = &kv[i].Value
-		}
-		err := rows.Scan(columns_ptr_to_values...)
-		if err != nil {
-			return nil, err
-		}
-		// Convert []byte to string for all dialects (MySQL, SQLite, PostgreSQL can all return []byte for certain column types)
-		for i, kvv := range kv {
-			if v, ok := kvv.Value.([]byte); ok {
-				kv[i] = kstrct.KV{Key: kvv.Key, Value: string(v)}
-			}
-		}
-		switch {
-		case isStrct && !isChan:
-			if !isNested {
-				if isPtr {
-					t := ref.Type().Elem()
-					newElem := reflect.New(t).Interface().(T)
-					err := kstrct.Fill(newElem, kv)
-					if lg.CheckError(err) {
-						return nil, err
-					}
-					*sl.dest = append(*sl.dest, newElem)
-				} else {
-					err := kstrct.Fill(temp, kv)
-					if lg.CheckError(err) {
-						return nil, err
-					}
-					*sl.dest = append(*sl.dest, *temp)
-					ResetStruct(temp)
-				}
-				continue loop
-			}
-			if len(lastData) == 0 {
-				lastData = make([]kstrct.KV, len(kv))
-				copy(lastData, kv)
-				if isPtr {
-					t := reflect.TypeOf(*new(T)).Elem()
-					newElem := reflect.New(t).Interface().(T)
-					*sl.dest = append(*sl.dest, newElem)
-					temp = &(*sl.dest)[0]
-					err := kstrct.Fill(*temp, kv, true)
-					if lg.CheckError(err) {
-						return nil, err
-					}
-				} else {
-					*sl.dest = append(*sl.dest, *new(T))
-					temp = &(*sl.dest)[0]
-					err := kstrct.Fill(temp, kv, true)
-					if lg.CheckError(err) {
-						return nil, err
-					}
-				}
-			} else {
-				for _, kvv := range kv {
-					if kvv.Key == columns[0] {
-						foundk := false
-						for _, ld := range lastData {
-							if ld.Key == columns[0] && ld.Value == kvv.Value {
-								foundk = true
-								break
-							}
-						}
-						if !foundk {
-							lastData = append(lastData, kvv)
-							index++
-							if isPtr {
-								t := reflect.TypeOf(*new(T)).Elem()
-								newElem := reflect.New(t).Interface().(T)
-								*sl.dest = append(*sl.dest, newElem)
-								temp = &(*sl.dest)[index]
-								err := kstrct.Fill(*temp, kv, true)
-								if lg.CheckError(err) {
-									return nil, err
-								}
-							} else {
-								*sl.dest = append(*sl.dest, *new(T))
-								temp = &(*sl.dest)[index]
-								err := kstrct.Fill(temp, kv, true)
-								if lg.CheckError(err) {
-									return nil, err
-								}
-							}
-						} else {
-							lastData = append(lastData, kvv)
-							if !isPtr {
-								err := kstrct.Fill(&(*sl.dest)[index], kv, true)
-								if lg.CheckError(err) {
-									return nil, err
-								}
-							} else {
-								err := kstrct.Fill((*sl.dest)[index], kv, true)
-								if lg.CheckError(err) {
-									return nil, err
-								}
-							}
-
-						}
-						break
-					}
-				}
-			}
-			continue loop
-		case isMap && !isChan:
-			if isNested {
-				return nil, fmt.Errorf("map is not nested struct")
-			}
-			m := make(map[string]any, len(kv))
-			for _, kvv := range kv {
-				m[kvv.Key] = kvv.Value
-			}
-			if isPtr {
-				if v, ok := any(&m).(T); ok {
-					*sl.dest = append(*sl.dest, v)
-				}
-			} else {
-				if v, ok := any(m).(T); ok {
-					*sl.dest = append(*sl.dest, v)
-				}
-			}
-			continue loop
-		case isArith && !isChan:
-			if isNested {
-				return nil, fmt.Errorf("arithmetic types cannot be nested")
-			}
-			if len(kv) == 1 {
-				for _, vKV := range kv {
-					vv := vKV.Value
-					if isPtr {
-						if vok, ok := any(&vv).(T); ok {
-							*sl.dest = append(*sl.dest, vok)
-						} else {
-							elem := reflect.New(ref.Type()).Elem()
-							err := kstrct.SetReflectFieldValue(elem, vKV.Value)
-							if err != nil {
-								return nil, err
-							}
-							*sl.dest = append(*sl.dest, elem.Interface().(T))
-						}
-					} else {
-						if vok, ok := any(vv).(T); ok {
-							*sl.dest = append(*sl.dest, vok)
-						} else {
-							elem := reflect.New(ref.Type()).Elem()
-							err := kstrct.SetReflectFieldValue(elem, vKV.Value)
-							if err != nil {
-								return nil, err
-							}
-							*sl.dest = append(*sl.dest, elem.Interface().(T))
-						}
-					}
-				}
-				continue loop
-			}
-		case isChan:
-			switch {
-			case isStrct:
-				if isPtr {
-					return nil, fmt.Errorf("channel of pointers not allowed in case of structs")
-				}
-				if !isNested {
-					err := kstrct.Fill((*sl.dest)[0], kv)
-					if lg.CheckError(err) {
-						return nil, err
-					}
-					continue loop
-				} else {
-					err := kstrct.Fill((*sl.dest)[0], kv, true)
-					if lg.CheckError(err) {
-						return nil, err
-					}
-					continue loop
-				}
-
-			case isMap:
-				if isNested {
-					return nil, fmt.Errorf("map cannot be nested")
-				}
-				m := make(map[string]any, len(kv))
-				for _, vkv := range kv {
-					m[vkv.Key] = vkv.Value
-				}
-				if v, ok := any((*sl.dest)[0]).(chan map[string]any); ok {
-					v <- m
-				} else if v, ok := any((*sl.dest)[0]).(chan *map[string]any); ok {
-					v <- &m
-				}
-				continue loop
-			case isArith:
-				if isNested {
-					return nil, fmt.Errorf("type cannot be nested")
-				}
-				chanType := reflect.New(ref.Type().Elem()).Elem()
-				for _, vKv := range kv {
-					if chanType.Kind() == reflect.Struct || (chanType.Kind() == reflect.Ptr && chanType.Elem().Kind() == reflect.Struct) {
-						m := make(map[string]any, len(kv))
-						for _, vkv := range kv {
-							m[vkv.Key] = vkv.Value
-						}
-						err := kstrct.SetReflectFieldValue(chanType, m)
-						if lg.CheckError(err) {
-							return nil, err
-						}
-					} else {
-						err := kstrct.SetReflectFieldValue(chanType, vKv.Value)
-						if lg.CheckError(err) {
-							return nil, err
-						}
-					}
-					reflect.ValueOf((*sl.dest)[0]).Send(chanType)
-				}
-			default:
-				return nil, fmt.Errorf("channel case not handled")
-			}
-		default:
-			return nil, fmt.Errorf("default triggered, case not handled")
-		}
 	}
 	if useCache && !sl.nocache && !isChan && len(*sl.dest) > 0 {
 		cacheQ.Set(stt, *sl.dest)
@@ -430,6 +185,10 @@ loop:
 }
 
 func (sl *Selector[T]) Named(statement string, args map[string]any, unsafe ...bool) ([]T, error) {
+	return sl.named(statement, args, false, unsafe...)
+}
+
+func (sl *Selector[T]) named(statement string, args map[string]any, single bool, unsafe ...bool) ([]T, error) {
 	if sl == nil || sl.dest == nil {
 		return nil, errors.New("selector or destination is nil")
 	}
@@ -448,12 +207,16 @@ func (sl *Selector[T]) Named(statement string, args map[string]any, unsafe ...bo
 	}
 
 	typ := fmt.Sprintf("%T", *new(T))
-	ref := reflect.ValueOf(sl.dest)
 
 	var stt string
 	if useCache && !sl.nocache {
-		// Include database name and type in cache key to prevent cross-database and cross-type cache collisions
-		stt = sl.db.Name + "::" + typ + "::" + statement + fmt.Sprint(args)
+		// Include database name and type in cache key to prevent cross-database and cross-type cache collisions.
+		// Prefix with "one::" for single-row queries so NamedOne() never truncates cached results for Named().
+		if single {
+			stt = "one::" + sl.db.Name + "::" + typ + "::" + statement + fmt.Sprint(args)
+		} else {
+			stt = sl.db.Name + "::" + typ + "::" + statement + fmt.Sprint(args)
+		}
 		if v, ok := cacheQ.Get(stt); ok {
 			if cached, ok := v.([]T); ok {
 				if len(*sl.dest) == 0 {
@@ -522,50 +285,79 @@ func (sl *Selector[T]) Named(statement string, args map[string]any, unsafe ...bo
 	if err != nil {
 		return nil, err
 	}
-	columns, err := rows.Columns()
+	isChan, err := sl.scanRows(rows, single)
 	if err != nil {
 		return nil, err
 	}
-	isMap, isChan, isStrct, isArith, isPtr := false, false, false, false, false
-	if typ[0] == '*' {
-		isPtr = true
-		typ = typ[1:]
+	if useCache && !sl.nocache && !isChan && len(*sl.dest) > 0 {
+		cacheQ.Set(stt, *sl.dest)
+	}
+	return *sl.dest, nil
+}
+
+func (sl *Selector[T]) scanRows(rows *sql.Rows, single bool) (bool, error) {
+	defer rows.Close()
+	columns, err := rows.Columns()
+	if err != nil {
+		return false, err
+	}
+
+	tType := reflect.TypeFor[T]()
+	isPtr := tType.Kind() == reflect.Pointer
+	baseType := tType
+	if isPtr {
+		baseType = tType.Elem()
 	}
 	isNested := sl.nested
-	if len(*sl.dest) == 1 || len(typ) >= 4 && typ[:4] == "chan" {
-		isChan = true
-		if strings.Contains(typ, "map[string]") {
-			isMap = true
-		}
-	}
-	if typ[:3] == "map" {
+	isChan := len(*sl.dest) == 1 || baseType.Kind() == reflect.Chan
+	timeType := reflect.TypeFor[time.Time]()
+	isMap, isStrct, isArith := false, false, false
+	switch baseType.Kind() {
+	case reflect.Map:
 		isMap = true
-	} else if isNested || strings.Contains(typ, ".") || ref.Kind() == reflect.Struct || (ref.Kind() == reflect.Chan && ref.Type().Elem().Kind() == reflect.Struct) {
-		if strings.HasSuffix(typ, "Time") {
+	case reflect.Chan:
+		elemType := baseType.Elem()
+		if elemType.Kind() == reflect.Pointer {
+			elemType = elemType.Elem()
+		}
+		switch elemType.Kind() {
+		case reflect.Map:
+			isMap = true
+		case reflect.Struct:
+			if elemType == timeType {
+				isArith = true
+			} else {
+				isStrct = true
+			}
+		default:
+			isArith = true
+		}
+	case reflect.Struct:
+		if baseType == timeType {
 			isArith = true
 		} else {
 			isStrct = true
 		}
-	} else {
+	default:
 		isArith = true
 	}
+
 	var (
-		columns_ptr_to_values = make([]any, len(columns))
-		kv                    = make([]kstrct.KV, len(columns))
-		temp                  = new(T)
-		lastData              []kstrct.KV
+		columnsPtrToValues = make([]any, len(columns))
+		kv                 = make([]kstrct.KV, len(columns))
+		temp               = new(T)
+		zero               T
+		lastData           []kstrct.KV
+		index              = 0
 	)
-	index := 0
-	defer rows.Close()
 loop:
 	for rows.Next() {
 		for i := range kv {
 			kv[i].Key = columns[i]
-			columns_ptr_to_values[i] = &kv[i].Value
+			columnsPtrToValues[i] = &kv[i].Value
 		}
-		err := rows.Scan(columns_ptr_to_values...)
-		if err != nil {
-			return nil, err
+		if err := rows.Scan(columnsPtrToValues...); err != nil {
+			return isChan, err
 		}
 		// Convert []byte to string for all dialects (MySQL, SQLite, PostgreSQL can all return []byte for certain column types)
 		for i, kvv := range kv {
@@ -577,20 +369,20 @@ loop:
 		case isStrct && !isChan:
 			if !isNested {
 				if isPtr {
-					t := ref.Type().Elem()
-					newElem := reflect.New(t).Interface().(T)
-					err := kstrct.Fill(newElem, kv)
-					if lg.CheckError(err) {
-						return nil, err
+					newElem := reflect.New(baseType).Interface().(T)
+					if err := kstrct.Fill(newElem, kv); lg.CheckError(err) {
+						return isChan, err
 					}
 					*sl.dest = append(*sl.dest, newElem)
 				} else {
-					err := kstrct.Fill(temp, kv)
-					if lg.CheckError(err) {
-						return nil, err
+					if err := kstrct.Fill(temp, kv); lg.CheckError(err) {
+						return isChan, err
 					}
 					*sl.dest = append(*sl.dest, *temp)
-					ResetStruct(temp)
+					*temp = zero
+				}
+				if single {
+					break loop
 				}
 				continue loop
 			}
@@ -598,20 +390,17 @@ loop:
 				lastData = make([]kstrct.KV, len(kv))
 				copy(lastData, kv)
 				if isPtr {
-					t := reflect.TypeOf(*new(T)).Elem()
-					newElem := reflect.New(t).Interface().(T)
+					newElem := reflect.New(baseType).Interface().(T)
 					*sl.dest = append(*sl.dest, newElem)
 					temp = &(*sl.dest)[0]
-					err := kstrct.Fill(*temp, kv, true)
-					if lg.CheckError(err) {
-						return nil, err
+					if err := kstrct.Fill(*temp, kv, true); lg.CheckError(err) {
+						return isChan, err
 					}
 				} else {
-					*sl.dest = append(*sl.dest, *new(T))
+					*sl.dest = append(*sl.dest, zero)
 					temp = &(*sl.dest)[0]
-					err := kstrct.Fill(temp, kv, true)
-					if lg.CheckError(err) {
-						return nil, err
+					if err := kstrct.Fill(temp, kv, true); lg.CheckError(err) {
+						return isChan, err
 					}
 				}
 			} else {
@@ -625,39 +414,36 @@ loop:
 							}
 						}
 						if !foundk {
+							if single {
+								break loop
+							}
 							lastData = append(lastData, kvv)
 							index++
 							if isPtr {
-								t := reflect.TypeOf(*new(T)).Elem()
-								newElem := reflect.New(t).Interface().(T)
+								newElem := reflect.New(baseType).Interface().(T)
 								*sl.dest = append(*sl.dest, newElem)
 								temp = &(*sl.dest)[index]
-								err := kstrct.Fill(*temp, kv, true)
-								if lg.CheckError(err) {
-									return nil, err
+								if err := kstrct.Fill(*temp, kv, true); lg.CheckError(err) {
+									return isChan, err
 								}
 							} else {
-								*sl.dest = append(*sl.dest, *new(T))
+								*sl.dest = append(*sl.dest, zero)
 								temp = &(*sl.dest)[index]
-								err := kstrct.Fill(temp, kv, true)
-								if lg.CheckError(err) {
-									return nil, err
+								if err := kstrct.Fill(temp, kv, true); lg.CheckError(err) {
+									return isChan, err
 								}
 							}
 						} else {
 							lastData = append(lastData, kvv)
 							if !isPtr {
-								err := kstrct.Fill(&(*sl.dest)[index], kv, true)
-								if lg.CheckError(err) {
-									return nil, err
+								if err := kstrct.Fill(&(*sl.dest)[index], kv, true); lg.CheckError(err) {
+									return isChan, err
 								}
 							} else {
-								err := kstrct.Fill((*sl.dest)[index], kv, true)
-								if lg.CheckError(err) {
-									return nil, err
+								if err := kstrct.Fill((*sl.dest)[index], kv, true); lg.CheckError(err) {
+									return isChan, err
 								}
 							}
-
 						}
 						break
 					}
@@ -666,7 +452,7 @@ loop:
 			continue loop
 		case isMap && !isChan:
 			if isNested {
-				return nil, fmt.Errorf("map is not nested struct")
+				return isChan, fmt.Errorf("map is not nested struct")
 			}
 			m := make(map[string]any, len(kv))
 			for _, kvv := range kv {
@@ -681,38 +467,27 @@ loop:
 					*sl.dest = append(*sl.dest, v)
 				}
 			}
+			if single {
+				break loop
+			}
 			continue loop
 		case isArith && !isChan:
 			if isNested {
-				return nil, fmt.Errorf("this type cannot be nested")
+				return isChan, fmt.Errorf("arithmetic types cannot be nested")
 			}
 			if len(kv) == 1 {
-				for _, vKV := range kv {
-					vv := vKV.Value
-					if isPtr {
-						if vok, ok := any(&vv).(T); ok {
-							*sl.dest = append(*sl.dest, vok)
-						} else {
-							elem := reflect.New(ref.Type()).Elem()
-							err := kstrct.SetReflectFieldValue(elem, vKV.Value)
-							if err != nil {
-								return nil, err
-							}
-							*sl.dest = append(*sl.dest, elem.Interface().(T))
-						}
-					} else {
-						if vok, ok := any(vv).(T); ok {
-							*sl.dest = append(*sl.dest, vok)
-						} else {
-							elem := reflect.New(ref.Type()).Elem()
-							err := kstrct.SetReflectFieldValue(elem, vKV.Value)
-							if err != nil {
-								return nil, err
-							}
-							inter := elem.Interface()
-							*sl.dest = append(*sl.dest, inter.(T))
-						}
+				vKV := kv[0]
+				if v, ok := convertScalar[T](vKV.Value, isPtr); ok {
+					*sl.dest = append(*sl.dest, v)
+				} else {
+					elem := reflect.New(tType).Elem()
+					if err := kstrct.SetReflectFieldValue(elem, vKV.Value); err != nil {
+						return isChan, err
 					}
+					*sl.dest = append(*sl.dest, elem.Interface().(T))
+				}
+				if single {
+					break loop
 				}
 				continue loop
 			}
@@ -720,24 +495,21 @@ loop:
 			switch {
 			case isStrct:
 				if isPtr {
-					return nil, fmt.Errorf("channel of pointers not allowed in case of structs")
+					return isChan, fmt.Errorf("channel of pointers not allowed in case of structs")
 				}
 				if !isNested {
-					err := kstrct.Fill((*sl.dest)[0], kv)
-					if lg.CheckError(err) {
-						return nil, err
-					}
-					continue loop
-				} else {
-					err := kstrct.Fill((*sl.dest)[0], kv, true)
-					if lg.CheckError(err) {
-						return nil, err
+					if err := kstrct.Fill((*sl.dest)[0], kv); lg.CheckError(err) {
+						return isChan, err
 					}
 					continue loop
 				}
+				if err := kstrct.Fill((*sl.dest)[0], kv, true); lg.CheckError(err) {
+					return isChan, err
+				}
+				continue loop
 			case isMap:
 				if isNested {
-					return nil, fmt.Errorf("map cannot be nested")
+					return isChan, fmt.Errorf("map cannot be nested")
 				}
 				m := make(map[string]any, len(kv))
 				for _, vkv := range kv {
@@ -751,43 +523,136 @@ loop:
 				continue loop
 			case isArith:
 				if isNested {
-					return nil, fmt.Errorf("type cannot be nested")
+					return isChan, fmt.Errorf("type cannot be nested")
 				}
-				chanType := reflect.New(ref.Type().Elem()).Elem()
+				chanType := reflect.New(baseType.Elem()).Elem()
 				for _, vKv := range kv {
 					if chanType.Kind() == reflect.Struct || (chanType.Kind() == reflect.Ptr && chanType.Elem().Kind() == reflect.Struct) {
 						m := make(map[string]any, len(kv))
 						for _, vkv := range kv {
 							m[vkv.Key] = vkv.Value
 						}
-						err := kstrct.SetReflectFieldValue(chanType, m)
-						if lg.CheckError(err) {
-							return nil, err
+						if err := kstrct.SetReflectFieldValue(chanType, m); lg.CheckError(err) {
+							return isChan, err
 						}
 					} else {
-						err := kstrct.SetReflectFieldValue(chanType, vKv.Value)
-						if lg.CheckError(err) {
-							return nil, err
+						if err := kstrct.SetReflectFieldValue(chanType, vKv.Value); lg.CheckError(err) {
+							return isChan, err
 						}
 					}
 					reflect.ValueOf((*sl.dest)[0]).Send(chanType)
 				}
 			default:
-				return nil, fmt.Errorf("channel case not handled")
+				return isChan, fmt.Errorf("channel case not handled")
 			}
 		default:
-			return nil, fmt.Errorf("default triggered, case not handled")
+			return isChan, fmt.Errorf("default triggered, case not handled")
 		}
 	}
-	if useCache && !sl.nocache && !isChan && len(*sl.dest) > 0 {
-		cacheQ.Set(stt, *sl.dest)
+	if err := rows.Err(); err != nil {
+		return isChan, err
 	}
-	return *sl.dest, nil
+	return isChan, nil
+}
+
+func convertScalar[T any](val any, isPtr bool) (T, bool) {
+	var out T
+	if val == nil {
+		return out, true
+	}
+	if !isPtr {
+		if vok, ok := val.(T); ok {
+			return vok, true
+		}
+		switch p := any(&out).(type) {
+		case *int:
+			if v, ok := val.(int64); ok {
+				*p = int(v)
+				return out, true
+			}
+		case *int32:
+			if v, ok := val.(int64); ok {
+				*p = int32(v)
+				return out, true
+			}
+		case *int16:
+			if v, ok := val.(int64); ok {
+				*p = int16(v)
+				return out, true
+			}
+		case *int8:
+			if v, ok := val.(int64); ok {
+				*p = int8(v)
+				return out, true
+			}
+		case *uint:
+			if v, ok := val.(int64); ok {
+				*p = uint(v)
+				return out, true
+			}
+		case *uint64:
+			if v, ok := val.(int64); ok {
+				*p = uint64(v)
+				return out, true
+			}
+		case *uint32:
+			if v, ok := val.(int64); ok {
+				*p = uint32(v)
+				return out, true
+			}
+		case *float32:
+			if v, ok := val.(float64); ok {
+				*p = float32(v)
+				return out, true
+			}
+		}
+		return out, false
+	}
+	switch p := any(&out).(type) {
+	case **string:
+		if v, ok := val.(string); ok {
+			*p = &v
+			return out, true
+		}
+	case **int:
+		if v, ok := val.(int64); ok {
+			vv := int(v)
+			*p = &vv
+			return out, true
+		}
+	case **int64:
+		if v, ok := val.(int64); ok {
+			*p = &v
+			return out, true
+		}
+	case **uint:
+		if v, ok := val.(int64); ok {
+			vv := uint(v)
+			*p = &vv
+			return out, true
+		}
+	case **float64:
+		if v, ok := val.(float64); ok {
+			*p = &v
+			return out, true
+		}
+	case **bool:
+		if v, ok := val.(bool); ok {
+			*p = &v
+			return out, true
+		}
+	case **time.Time:
+		if v, ok := val.(time.Time); ok {
+			*p = &v
+			return out, true
+		}
+	}
+	return out, false
 }
 
 // One executes the query and returns a single record of T. Returns ErrNoData if no row was found.
 func (sl *Selector[T]) One(statement string, args ...any) (T, error) {
-	res, err := sl.Query(statement, args...)
+	res, err := sl.query(statement, true, args...)
 	if err != nil {
 		return *new(T), err
 	}
@@ -799,7 +664,7 @@ func (sl *Selector[T]) One(statement string, args ...any) (T, error) {
 
 // NamedOne executes the named query and returns a single record of T. Returns ErrNoData if no row was found.
 func (sl *Selector[T]) NamedOne(statement string, args map[string]any, unsafe ...bool) (T, error) {
-	res, err := sl.Named(statement, args, unsafe...)
+	res, err := sl.named(statement, args, true, unsafe...)
 	if err != nil {
 		return *new(T), err
 	}

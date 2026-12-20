@@ -1094,15 +1094,6 @@ func getExistingIndexes(conn *sql.DB, tableName, dialect string) []string {
 	return indexes
 }
 
-func containsString(slice []string, val string) bool {
-	for _, s := range slice {
-		if strings.EqualFold(s, val) {
-			return true
-		}
-	}
-	return false
-}
-
 func getIndexedColumns(conn *sql.DB, tableName, dialect string) map[string]bool {
 	indexedCols := make(map[string]bool)
 	if conn == nil {
