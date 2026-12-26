@@ -189,10 +189,11 @@ func New(dbType Dialect, dbName string, dbDriver driver.Driver, dbDSN ...string)
 
 	if !dbFound {
 		databases = append(databases, DatabaseEntity{
-			Name:    dbName,
-			Conn:    conn,
-			Dialect: dbType,
-			Tables:  []TableEntity{},
+			Name:      dbName,
+			Conn:      conn,
+			Dialect:   dbType,
+			Tables:    []TableEntity{},
+			stmtCache: newPreparedStmtCache(defaultMaxPreparedStmts),
 		})
 	}
 	err = AutoMigrate[TablesInfos]("_tables_infos", dbName)
@@ -743,9 +744,10 @@ func GetAllColumnsTypes(table string, dbName ...string) (map[string]string, []st
 // Shutdown shutdown many database
 func Shutdown(dbNames ...string) error {
 	if len(dbNames) > 0 {
-		for _, db := range databases {
-			if SliceContains(dbNames, db.Name) {
-				if err := db.Conn.Close(); err != nil {
+		for i := range databases {
+			if SliceContains(dbNames, databases[i].Name) {
+				databases[i].closeStmtCache()
+				if err := databases[i].Conn.Close(); err != nil {
 					return err
 				}
 			}
@@ -753,6 +755,7 @@ func Shutdown(dbNames ...string) error {
 		return nil
 	} else {
 		for i := range databases {
+			databases[i].closeStmtCache()
 			if err := databases[i].Conn.Close(); err != nil {
 				return err
 			}

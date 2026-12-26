@@ -307,6 +307,14 @@ type Stmt struct {
 	query string
 }
 
+type legacyStmtExec interface {
+	Exec(args []driver.Value) (driver.Result, error)
+}
+
+type legacyStmtQuery interface {
+	Query(args []driver.Value) (driver.Rows, error)
+}
+
 func (stmt *Stmt) execContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
 	if s, ok := stmt.Stmt.(driver.StmtExecContext); ok {
 		return s.ExecContext(ctx, args)
@@ -317,7 +325,7 @@ func (stmt *Stmt) execContext(ctx context.Context, args []driver.NamedValue) (dr
 		values[arg.Ordinal-1] = arg.Value
 	}
 
-	return stmt.Exec(values)
+	return legacyStmtExec(stmt.Stmt).Exec(values)
 }
 
 func (stmt *Stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
@@ -351,7 +359,7 @@ func (stmt *Stmt) queryContext(ctx context.Context, args []driver.NamedValue) (d
 	for _, arg := range args {
 		values[arg.Ordinal-1] = arg.Value
 	}
-	return stmt.Query(values)
+	return legacyStmtQuery(stmt.Stmt).Query(values)
 }
 
 func (stmt *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {

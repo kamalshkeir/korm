@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/kamalshkeir/kstrct"
 	"github.com/kamalshkeir/lg"
@@ -22,22 +23,22 @@ func adaptAsSingleToDoubleQuotes(statement string) string {
 }
 
 type Selector[T any] struct {
-	nested  bool
-	debug   bool
-	ctx     context.Context
-	db      *DatabaseEntity
-	tx      *sql.Tx
-	dest    *[]T
-	nocache bool
-	trace   bool
+	nested      bool
+	debug       bool
+	ctx         context.Context
+	db          *DatabaseEntity
+	tx          *sql.Tx
+	dest        *[]T
+	defaultDest []T
+	nocache     bool
+	trace       bool
 }
 
 func Select[T any](nestedSlice ...bool) *Selector[T] {
-	var dest []T
 	s := &Selector[T]{
-		dest: &dest,
-		db:   &databases[0],
+		db: &databases[0],
 	}
+	s.dest = &s.defaultDest
 	if len(nestedSlice) > 0 && nestedSlice[0] {
 		s.nested = true
 	}
@@ -111,6 +112,45 @@ func (sl *Selector[T]) Query(statement string, args ...any) ([]T, error) {
 	return sl.query(statement, false, args...)
 }
 
+func (sl *Selector[T]) execQuery(statement string, args []any, allowStmtCache bool) (*sql.Rows, error) {
+	if sl.tx != nil {
+		if sl.ctx != nil {
+			return sl.tx.QueryContext(sl.ctx, statement, args...)
+		}
+		return sl.tx.Query(statement, args...)
+	}
+	if allowStmtCache && sl.db.stmtCache != nil {
+		if stmt := sl.db.stmtCache.getOrPrepare(sl.ctx, sl.db.Conn, statement); stmt != nil {
+			if sl.ctx != nil {
+				return stmt.QueryContext(sl.ctx, args...)
+			}
+			return stmt.Query(args...)
+		}
+	}
+	if sl.ctx != nil {
+		return sl.db.Conn.QueryContext(sl.ctx, statement, args...)
+	}
+	return sl.db.Conn.Query(statement, args...)
+}
+
+func (sl *Selector[T]) prepareStatement(statement string, args []any) (string, []any) {
+	hasSlice, hasTime := false, false
+	if len(args) > 0 {
+		hasSlice, hasTime = inspectQueryArgs(args)
+	}
+	if hasSlice {
+		statement, args = In(statement, args...)
+		AdaptPlaceholdersToDialect(&statement, sl.db.Dialect)
+		statement = adaptAsSingleToDoubleQuotes(statement)
+	} else {
+		statement = adaptSelectorSQL(statement, sl.db.Dialect)
+	}
+	if hasTime {
+		adaptTimeToUnixArgs(&args)
+	}
+	return statement, args
+}
+
 func (sl *Selector[T]) query(statement string, single bool, args ...any) ([]T, error) {
 	if sl == nil || sl.dest == nil {
 		return nil, errors.New("selector or destination is nil")
@@ -127,10 +167,9 @@ func (sl *Selector[T]) query(statement string, single bool, args ...any) ([]T, e
 		sl.ctx = context.WithValue(context.Background(), traceEnabledKey, true)
 	}
 
-	typ := fmt.Sprintf("%T", *new(T))
-
 	var stt string
 	if useCache && !sl.nocache {
+		typ := cachedTypeName[T]()
 		// Include database name and type in cache key to prevent cross-database and cross-type cache collisions.
 		// Prefix with "one::" for single-row queries so One() never truncates cached results for Query().
 		if single {
@@ -148,29 +187,12 @@ func (sl *Selector[T]) query(statement string, single bool, args ...any) ([]T, e
 		}
 	}
 
-	// Expand IN clause arguments before dialect adaptation
-	statement, args = In(statement, args...)
-	AdaptPlaceholdersToDialect(&statement, sl.db.Dialect)
-	adaptTimeToUnixArgs(&args)
-	// Replace AS 'alias' with AS "alias" for PostgreSQL compatibility
-	statement = adaptAsSingleToDoubleQuotes(statement)
-	var rows *sql.Rows
-	var err error
+	statement, args = sl.prepareStatement(statement, args)
 	if sl.debug {
 		lg.Info("DEBUG SELECTOR", "statement", statement, "args", fmt.Sprintf("%v", args))
 	}
 
-	if sl.tx != nil {
-		if sl.ctx != nil {
-			rows, err = sl.tx.QueryContext(sl.ctx, statement, args...)
-		} else {
-			rows, err = sl.tx.Query(statement, args...)
-		}
-	} else if sl.ctx != nil {
-		rows, err = sl.db.Conn.QueryContext(sl.ctx, statement, args...)
-	} else {
-		rows, err = sl.db.Conn.Query(statement, args...)
-	}
+	rows, err := sl.execQuery(statement, args, true)
 	if err != nil {
 		return nil, err
 	}
@@ -206,10 +228,9 @@ func (sl *Selector[T]) named(statement string, args map[string]any, single bool,
 		sl.ctx = context.WithValue(sl.ctx, traceEnabledKey, true)
 	}
 
-	typ := fmt.Sprintf("%T", *new(T))
-
 	var stt string
 	if useCache && !sl.nocache {
+		typ := cachedTypeName[T]()
 		// Include database name and type in cache key to prevent cross-database and cross-type cache collisions.
 		// Prefix with "one::" for single-row queries so NamedOne() never truncates cached results for Named().
 		if single {
@@ -266,22 +287,11 @@ func (sl *Selector[T]) named(statement string, args map[string]any, single bool,
 	}
 	// Replace AS 'alias' with AS "alias" for PostgreSQL compatibility
 	query = adaptAsSingleToDoubleQuotes(query)
-	var rows *sql.Rows
-	var err error
 	if sl.debug {
 		lg.Printfs("yl%s , args: %v", query, newargs)
 	}
-	if sl.tx != nil {
-		if sl.ctx != nil {
-			rows, err = sl.tx.QueryContext(sl.ctx, query, newargs...)
-		} else {
-			rows, err = sl.tx.Query(query, newargs...)
-		}
-	} else if sl.ctx != nil {
-		rows, err = sl.db.Conn.QueryContext(sl.ctx, query, newargs...)
-	} else {
-		rows, err = sl.db.Conn.Query(query, newargs...)
-	}
+	isUnsafe := len(unsafe) > 0 && unsafe[0]
+	rows, err := sl.execQuery(query, newargs, !isUnsafe)
 	if err != nil {
 		return nil, err
 	}
@@ -340,6 +350,12 @@ func (sl *Selector[T]) scanRows(rows *sql.Rows, single bool) (bool, error) {
 		}
 	default:
 		isArith = true
+	}
+
+	if isStrct && !isChan && !isNested {
+		if plan := getStructScanPlan(baseType, columns); plan.canDirect {
+			return false, sl.scanRowsDirect(rows, plan, isPtr, baseType, single)
+		}
 	}
 
 	var (
@@ -650,14 +666,147 @@ func convertScalar[T any](val any, isPtr bool) (T, bool) {
 	return out, false
 }
 
+func bindScanScratch(sc *scanScratch, plan *structScanPlan, basePtr unsafe.Pointer) {
+	for i, cp := range plan.cols {
+		switch cp.kind {
+		case scanKindDiscard:
+			continue
+		case scanKindScanner:
+			sc.dests[i] = reflect.NewAt(cp.typ, unsafe.Add(basePtr, cp.offset)).Interface()
+		default:
+			sc.cells[i].ptr = unsafe.Add(basePtr, cp.offset)
+		}
+	}
+}
+
+func releaseScanScratch(plan *structScanPlan, sc *scanScratch) {
+	for i := range sc.cells {
+		sc.cells[i].ptr = nil
+	}
+	if plan.hasScanner {
+		for i, cp := range plan.cols {
+			if cp.kind == scanKindScanner {
+				sc.dests[i] = nil
+			}
+		}
+	}
+	plan.scratchPool.Put(sc)
+}
+
+func (sl *Selector[T]) scanRowsDirect(rows *sql.Rows, plan *structScanPlan, isPtr bool, baseType reflect.Type, single bool) error {
+	sc := plan.scratchPool.Get().(*scanScratch)
+	defer releaseScanScratch(plan, sc)
+
+	if !isPtr {
+		var zero T
+		for rows.Next() {
+			idx := len(*sl.dest)
+			*sl.dest = append(*sl.dest, zero)
+			basePtr := unsafe.Pointer(&(*sl.dest)[idx])
+			bindScanScratch(sc, plan, basePtr)
+			if err := rows.Scan(sc.dests...); err != nil {
+				*sl.dest = (*sl.dest)[:idx]
+				return err
+			}
+			if single {
+				break
+			}
+		}
+	} else {
+		for rows.Next() {
+			elemVal := reflect.New(baseType)
+			basePtr := elemVal.UnsafePointer()
+			bindScanScratch(sc, plan, basePtr)
+			if err := rows.Scan(sc.dests...); err != nil {
+				return err
+			}
+			*sl.dest = append(*sl.dest, elemVal.Interface().(T))
+			if single {
+				break
+			}
+		}
+	}
+	return rows.Err()
+}
+
 // One executes the query and returns a single record of T. Returns ErrNoData if no row was found.
 func (sl *Selector[T]) One(statement string, args ...any) (T, error) {
+	var zero T
+	if sl != nil && sl.dest == &sl.defaultDest && (!useCache || sl.nocache) && !sl.nested {
+		tType := reflect.TypeFor[T]()
+		isPtr := tType.Kind() == reflect.Pointer
+		baseType := tType
+		if isPtr {
+			baseType = tType.Elem()
+		}
+		if baseType.Kind() == reflect.Struct && baseType != reflect.TypeFor[time.Time]() {
+			if sl.db == nil {
+				if len(databases) > 0 {
+					sl.db = &databases[0]
+				} else {
+					return zero, errors.New("no database connection available")
+				}
+			}
+			if sl.trace && sl.ctx == nil {
+				sl.ctx = context.WithValue(context.Background(), traceEnabledKey, true)
+			}
+			statement, args = sl.prepareStatement(statement, args)
+			if sl.debug {
+				lg.Info("DEBUG SELECTOR", "statement", statement, "args", fmt.Sprintf("%v", args))
+			}
+			rows, err := sl.execQuery(statement, args, true)
+			if err != nil {
+				return zero, err
+			}
+			columns, err := rows.Columns()
+			if err != nil {
+				_ = rows.Close()
+				return zero, err
+			}
+			if plan := getStructScanPlan(baseType, columns); plan.canDirect {
+				defer rows.Close()
+				if !rows.Next() {
+					if err := rows.Err(); err != nil {
+						return zero, err
+					}
+					return zero, ErrNoData
+				}
+				sc := plan.scratchPool.Get().(*scanScratch)
+				defer releaseScanScratch(plan, sc)
+				var out T
+				if !isPtr {
+					bindScanScratch(sc, plan, unsafe.Pointer(&out))
+				} else {
+					elemVal := reflect.New(baseType)
+					bindScanScratch(sc, plan, elemVal.UnsafePointer())
+					out = elemVal.Interface().(T)
+				}
+				if err := rows.Scan(sc.dests...); err != nil {
+					return zero, err
+				}
+				if err := rows.Err(); err != nil {
+					return zero, err
+				}
+				return out, nil
+			}
+			// Fallback to full scanRows without re-executing the query
+			_, err = sl.scanRows(rows, true)
+			if err != nil {
+				return zero, err
+			}
+			if len(*sl.dest) == 0 {
+				return zero, ErrNoData
+			}
+			return (*sl.dest)[0], nil
+		}
+	}
+
 	res, err := sl.query(statement, true, args...)
 	if err != nil {
-		return *new(T), err
+		return zero, err
 	}
 	if len(res) == 0 {
-		return *new(T), ErrNoData
+		return zero, ErrNoData
 	}
 	return res[0], nil
 }

@@ -44,10 +44,11 @@ type TablesInfos struct {
 
 // DatabaseEntity hold memory db state
 type DatabaseEntity struct {
-	Tables  []TableEntity
-	Name    string
-	Dialect string
-	Conn    *sql.DB
+	Tables    []TableEntity
+	Name      string
+	Dialect   string
+	Conn      *sql.DB
+	stmtCache *preparedStmtCache
 }
 
 type dbCache struct {
