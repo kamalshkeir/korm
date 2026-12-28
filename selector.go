@@ -192,6 +192,19 @@ func (sl *Selector[T]) query(statement string, single bool, args ...any) ([]T, e
 		lg.Info("DEBUG SELECTOR", "statement", statement, "args", fmt.Sprintf("%v", args))
 	}
 
+	if sl.tx == nil && sl.db.binPool != nil {
+		if res, handled, err := queryBinarySlice[T](sl.ctx, sl.db, statement, args, single, sl.nested); handled {
+			if err != nil {
+				return nil, err
+			}
+			*sl.dest = res
+			if useCache && !sl.nocache && len(*sl.dest) > 0 {
+				cacheQ.Set(stt, *sl.dest)
+			}
+			return *sl.dest, nil
+		}
+	}
+
 	rows, err := sl.execQuery(statement, args, true)
 	if err != nil {
 		return nil, err
@@ -291,6 +304,18 @@ func (sl *Selector[T]) named(statement string, args map[string]any, single bool,
 		lg.Printfs("yl%s , args: %v", query, newargs)
 	}
 	isUnsafe := len(unsafe) > 0 && unsafe[0]
+	if sl.tx == nil && !isUnsafe && sl.db.binPool != nil {
+		if res, handled, err := queryBinarySlice[T](sl.ctx, sl.db, query, newargs, single, sl.nested); handled {
+			if err != nil {
+				return nil, err
+			}
+			*sl.dest = res
+			if useCache && !sl.nocache && len(*sl.dest) > 0 {
+				cacheQ.Set(stt, *sl.dest)
+			}
+			return *sl.dest, nil
+		}
+	}
 	rows, err := sl.execQuery(query, newargs, !isUnsafe)
 	if err != nil {
 		return nil, err
@@ -739,7 +764,9 @@ func (sl *Selector[T]) One(statement string, args ...any) (T, error) {
 		if isPtr {
 			baseType = tType.Elem()
 		}
-		if baseType.Kind() == reflect.Struct && baseType != reflect.TypeFor[time.Time]() {
+		isFlatStruct := baseType.Kind() == reflect.Struct && baseType != reflect.TypeFor[time.Time]()
+		isScalar := isDirectScalarType(tType)
+		if isFlatStruct || isScalar {
 			if sl.db == nil {
 				if len(databases) > 0 {
 					sl.db = &databases[0]
@@ -747,57 +774,67 @@ func (sl *Selector[T]) One(statement string, args ...any) (T, error) {
 					return zero, errors.New("no database connection available")
 				}
 			}
-			if sl.trace && sl.ctx == nil {
-				sl.ctx = context.WithValue(context.Background(), traceEnabledKey, true)
-			}
-			statement, args = sl.prepareStatement(statement, args)
-			if sl.debug {
-				lg.Info("DEBUG SELECTOR", "statement", statement, "args", fmt.Sprintf("%v", args))
-			}
-			rows, err := sl.execQuery(statement, args, true)
-			if err != nil {
-				return zero, err
-			}
-			columns, err := rows.Columns()
-			if err != nil {
-				_ = rows.Close()
-				return zero, err
-			}
-			if plan := getStructScanPlan(baseType, columns); plan.canDirect {
-				defer rows.Close()
-				if !rows.Next() {
-					if err := rows.Err(); err != nil {
+			canDirectScalar := isScalar && sl.tx == nil && sl.db.binPool != nil
+			if isFlatStruct || canDirectScalar {
+				if sl.trace && sl.ctx == nil {
+					sl.ctx = context.WithValue(context.Background(), traceEnabledKey, true)
+				}
+				statement, args = sl.prepareStatement(statement, args)
+				if sl.debug {
+					lg.Info("DEBUG SELECTOR", "statement", statement, "args", fmt.Sprintf("%v", args))
+				}
+				if sl.tx == nil && sl.db.binPool != nil {
+					if out, handled, err := queryBinaryOne[T](sl.ctx, sl.db, statement, args); handled {
+						return out, err
+					}
+				}
+				if isFlatStruct {
+					rows, err := sl.execQuery(statement, args, true)
+					if err != nil {
 						return zero, err
 					}
-					return zero, ErrNoData
+					columns, err := rows.Columns()
+					if err != nil {
+						_ = rows.Close()
+						return zero, err
+					}
+					if plan := getStructScanPlan(baseType, columns); plan.canDirect {
+						defer rows.Close()
+						if !rows.Next() {
+							if err := rows.Err(); err != nil {
+								return zero, err
+							}
+							return zero, ErrNoData
+						}
+						sc := plan.scratchPool.Get().(*scanScratch)
+						defer releaseScanScratch(plan, sc)
+						var out T
+						if !isPtr {
+							bindScanScratch(sc, plan, unsafe.Pointer(&out))
+						} else {
+							elemVal := reflect.New(baseType)
+							bindScanScratch(sc, plan, elemVal.UnsafePointer())
+							out = elemVal.Interface().(T)
+						}
+						if err := rows.Scan(sc.dests...); err != nil {
+							return zero, err
+						}
+						if err := rows.Err(); err != nil {
+							return zero, err
+						}
+						return out, nil
+					}
+					// Fallback to full scanRows without re-executing the query
+					_, err = sl.scanRows(rows, true)
+					if err != nil {
+						return zero, err
+					}
+					if len(*sl.dest) == 0 {
+						return zero, ErrNoData
+					}
+					return (*sl.dest)[0], nil
 				}
-				sc := plan.scratchPool.Get().(*scanScratch)
-				defer releaseScanScratch(plan, sc)
-				var out T
-				if !isPtr {
-					bindScanScratch(sc, plan, unsafe.Pointer(&out))
-				} else {
-					elemVal := reflect.New(baseType)
-					bindScanScratch(sc, plan, elemVal.UnsafePointer())
-					out = elemVal.Interface().(T)
-				}
-				if err := rows.Scan(sc.dests...); err != nil {
-					return zero, err
-				}
-				if err := rows.Err(); err != nil {
-					return zero, err
-				}
-				return out, nil
 			}
-			// Fallback to full scanRows without re-executing the query
-			_, err = sl.scanRows(rows, true)
-			if err != nil {
-				return zero, err
-			}
-			if len(*sl.dest) == 0 {
-				return zero, ErrNoData
-			}
-			return (*sl.dest)[0], nil
 		}
 	}
 

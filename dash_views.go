@@ -147,7 +147,60 @@ var KanbanBoardCreate = func(c *ksmux.Context) {
 		return
 	}
 
-	c.Json(map[string]any{"success": true, "board": board})
+	c.Json(kanbanBoardResp{Success: true, Board: board})
+}
+
+type kanbanBoardResp struct {
+	Success bool  `json:"success"`
+	Board   Board `json:"board"`
+}
+
+type kanbanTaskResp struct {
+	Success bool `json:"success"`
+	Task    Task `json:"task"`
+}
+
+type terminalResp struct {
+	Type      string `json:"type"`
+	Content   string `json:"content"`
+	Directory string `json:"directory,omitempty"`
+}
+
+type terminalSuggestionsResp struct {
+	Suggestions []string `json:"suggestions"`
+}
+
+type queryExecErrorResp struct {
+	Success    bool    `json:"success"`
+	Error      string  `json:"error"`
+	DurationMs float64 `json:"durationMs"`
+	Query      string  `json:"query"`
+}
+
+type queryExecRowsResp struct {
+	Success    bool             `json:"success"`
+	Columns    []string         `json:"columns"`
+	Rows       []map[string]any `json:"rows"`
+	Count      int              `json:"count"`
+	DurationMs float64          `json:"durationMs"`
+	Query      string           `json:"query"`
+	Dialect    string           `json:"dialect"`
+	Database   string           `json:"database"`
+}
+
+type queryExecMutationResp struct {
+	Success    bool    `json:"success"`
+	Affected   int64   `json:"affected"`
+	DurationMs float64 `json:"durationMs"`
+	IsMutation bool    `json:"isMutation"`
+	Query      string  `json:"query"`
+	Dialect    string  `json:"dialect"`
+	Database   string  `json:"database"`
+}
+
+type queryCodeGenResp struct {
+	Success bool   `json:"success"`
+	GoCode  string `json:"go_code"`
 }
 
 var KanbanBoardDelete = func(c *ksmux.Context) {
@@ -164,7 +217,7 @@ var KanbanBoardDelete = func(c *ksmux.Context) {
 		return
 	}
 
-	c.Json(map[string]any{"success": true})
+	c.Json(jsonSuccessBoolResp{Success: true})
 }
 
 var KanbanTaskCreate = func(c *ksmux.Context) {
@@ -204,7 +257,7 @@ var KanbanTaskCreate = func(c *ksmux.Context) {
 		return
 	}
 
-	c.Json(map[string]any{"success": true, "task": task})
+	c.Json(kanbanTaskResp{Success: true, Task: task})
 }
 
 var KanbanTaskDelete = func(c *ksmux.Context) {
@@ -221,7 +274,7 @@ var KanbanTaskDelete = func(c *ksmux.Context) {
 		return
 	}
 
-	c.Json(map[string]any{"success": true})
+	c.Json(jsonSuccessBoolResp{Success: true})
 }
 
 var KanbanTaskMove = func(c *ksmux.Context) {
@@ -245,7 +298,7 @@ var KanbanTaskMove = func(c *ksmux.Context) {
 		}
 	}
 
-	c.Json(map[string]any{"success": true})
+	c.Json(jsonSuccessBoolResp{Success: true})
 }
 
 // WebSocket endpoint for terminal
@@ -255,7 +308,7 @@ var TerminalExecute = func(c *ksmux.Context) {
 		Session string `json:"session"`
 	}
 	if err := c.BodyStruct(&req); err != nil {
-		c.Json(map[string]any{"type": "error", "content": err.Error()})
+		c.Json(terminalResp{Type: "error", Content: err.Error()})
 		return
 	}
 
@@ -270,10 +323,10 @@ var TerminalExecute = func(c *ksmux.Context) {
 	termsessions.Set(req.Session, newDir)
 	lg.Debug("Updated session directory:", newDir) // Debug log
 
-	c.Json(map[string]any{
-		"type":      "output",
-		"content":   output,
-		"directory": newDir,
+	c.Json(terminalResp{
+		Type:      "output",
+		Content:   output,
+		Directory: newDir,
 	})
 }
 
@@ -846,7 +899,7 @@ var TerminalComplete = func(c *ksmux.Context) {
 	// Get the last word of the input (after any spaces)
 	parts := strings.Fields(input)
 	if len(parts) == 0 {
-		c.Json(map[string]any{"suggestions": []string{}})
+		c.Json(terminalSuggestionsResp{Suggestions: []string{}})
 		return
 	}
 
@@ -873,7 +926,7 @@ var TerminalComplete = func(c *ksmux.Context) {
 		files, err := os.ReadDir(targetDir)
 		if err != nil {
 			lg.Error("Error reading directory:", err)
-			c.Json(map[string]any{"suggestions": []string{}})
+			c.Json(terminalSuggestionsResp{Suggestions: []string{}})
 			return
 		}
 
@@ -891,7 +944,7 @@ var TerminalComplete = func(c *ksmux.Context) {
 			}
 		}
 
-		c.Json(map[string]any{"suggestions": suggestions})
+		c.Json(terminalSuggestionsResp{Suggestions: suggestions})
 		return
 	}
 
@@ -899,7 +952,7 @@ var TerminalComplete = func(c *ksmux.Context) {
 	files, err := os.ReadDir(targetDir)
 	if err != nil {
 		lg.Error("Error reading directory:", err)
-		c.Json(map[string]any{"suggestions": []string{}})
+		c.Json(terminalSuggestionsResp{Suggestions: []string{}})
 		return
 	}
 
@@ -914,7 +967,7 @@ var TerminalComplete = func(c *ksmux.Context) {
 		}
 	}
 
-	c.Json(map[string]any{"suggestions": suggestions})
+	c.Json(terminalSuggestionsResp{Suggestions: suggestions})
 }
 
 func copyFile(src, dst string) error {
@@ -985,20 +1038,14 @@ var QueryStudioView = func(c *ksmux.Context) {
 var QueryExecutePOST = func(c *ksmux.Context) {
 	body := c.BodyJson()
 	if body == nil {
-		c.Status(400).Json(map[string]any{
-			"success": false,
-			"error":   "empty JSON payload",
-		})
+		c.Status(400).Json(jsonSuccessErrorResp{Success: false, Error: "empty JSON payload"})
 		return
 	}
 
 	rawQuery, _ := body["query"].(string)
 	q := strings.TrimSpace(rawQuery)
 	if q == "" {
-		c.Status(400).Json(map[string]any{
-			"success": false,
-			"error":   "SQL query cannot be empty",
-		})
+		c.Status(400).Json(jsonSuccessErrorResp{Success: false, Error: "SQL query cannot be empty"})
 		return
 	}
 
@@ -1021,10 +1068,7 @@ var QueryExecutePOST = func(c *ksmux.Context) {
 
 	db, err := GetMemoryDatabase(dbName)
 	if err != nil || db == nil {
-		c.Status(404).Json(map[string]any{
-			"success": false,
-			"error":   "Database not found: " + dbName,
-		})
+		c.Status(404).Json(jsonSuccessErrorResp{Success: false, Error: "Database not found: " + dbName})
 		return
 	}
 
@@ -1057,11 +1101,11 @@ var QueryExecutePOST = func(c *ksmux.Context) {
 		rows, err := db.Conn.Query(qClean)
 		duration := float64(time.Since(start).Microseconds()) / 1000.0
 		if err != nil {
-			c.Json(map[string]any{
-				"success":    false,
-				"error":      err.Error(),
-				"durationMs": duration,
-				"query":      qClean,
+			c.Json(queryExecErrorResp{
+				Success:    false,
+				Error:      err.Error(),
+				DurationMs: duration,
+				Query:      qClean,
 			})
 			return
 		}
@@ -1069,11 +1113,11 @@ var QueryExecutePOST = func(c *ksmux.Context) {
 
 		cols, err := rows.Columns()
 		if err != nil {
-			c.Json(map[string]any{
-				"success":    false,
-				"error":      err.Error(),
-				"durationMs": duration,
-				"query":      qClean,
+			c.Json(queryExecErrorResp{
+				Success:    false,
+				Error:      err.Error(),
+				DurationMs: duration,
+				Query:      qClean,
 			})
 			return
 		}
@@ -1100,48 +1144,48 @@ var QueryExecutePOST = func(c *ksmux.Context) {
 		}
 
 		if err := rows.Err(); err != nil {
-			c.Json(map[string]any{
-				"success":    false,
-				"error":      err.Error(),
-				"durationMs": float64(time.Since(start).Microseconds()) / 1000.0,
-				"query":      qClean,
+			c.Json(queryExecErrorResp{
+				Success:    false,
+				Error:      err.Error(),
+				DurationMs: float64(time.Since(start).Microseconds()) / 1000.0,
+				Query:      qClean,
 			})
 			return
 		}
 
 		duration = float64(time.Since(start).Microseconds()) / 1000.0
-		c.Json(map[string]any{
-			"success":    true,
-			"columns":    cols,
-			"rows":       resultRows,
-			"count":      len(resultRows),
-			"durationMs": duration,
-			"query":      qClean,
-			"dialect":    db.Dialect,
-			"database":   db.Name,
+		c.Json(queryExecRowsResp{
+			Success:    true,
+			Columns:    cols,
+			Rows:       resultRows,
+			Count:      len(resultRows),
+			DurationMs: duration,
+			Query:      qClean,
+			Dialect:    db.Dialect,
+			Database:   db.Name,
 		})
 	} else {
 		// DDL / DML query
 		res, err := db.Conn.Exec(qClean)
 		duration := float64(time.Since(start).Microseconds()) / 1000.0
 		if err != nil {
-			c.Json(map[string]any{
-				"success":    false,
-				"error":      err.Error(),
-				"durationMs": duration,
-				"query":      qClean,
+			c.Json(queryExecErrorResp{
+				Success:    false,
+				Error:      err.Error(),
+				DurationMs: duration,
+				Query:      qClean,
 			})
 			return
 		}
 		affected, _ := res.RowsAffected()
-		c.Json(map[string]any{
-			"success":    true,
-			"affected":   affected,
-			"durationMs": duration,
-			"isMutation": true,
-			"query":      qClean,
-			"dialect":    db.Dialect,
-			"database":   db.Name,
+		c.Json(queryExecMutationResp{
+			Success:    true,
+			Affected:   affected,
+			DurationMs: duration,
+			IsMutation: true,
+			Query:      qClean,
+			Dialect:    db.Dialect,
+			Database:   db.Name,
 		})
 	}
 }
@@ -1348,7 +1392,7 @@ func GenerateSelectorGoCode(sqlQuery string, dbName string) string {
 var QueryCodeGenPOST = func(c *ksmux.Context) {
 	body := c.BodyJson()
 	if body == nil {
-		c.Status(400).Json(map[string]any{"success": false, "error": "empty JSON payload"})
+		c.Status(400).Json(jsonSuccessErrorResp{Success: false, Error: "empty JSON payload"})
 		return
 	}
 
@@ -1359,8 +1403,8 @@ var QueryCodeGenPOST = func(c *ksmux.Context) {
 	}
 
 	goCode := GenerateSelectorGoCode(sqlQuery, dbName)
-	c.Json(map[string]any{
-		"success": true,
-		"go_code": goCode,
+	c.Json(queryCodeGenResp{
+		Success: true,
+		GoCode:  goCode,
 	})
 }

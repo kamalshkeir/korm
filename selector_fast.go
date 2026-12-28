@@ -3,6 +3,7 @@ package korm
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strconv"
@@ -222,15 +223,106 @@ const (
 	scanKindFloat64
 	scanKindBool
 	scanKindBytes
+	scanKindTime
+	scanKindStringSlice
+	scanKindPtrString
+	scanKindPtrInt
+	scanKindPtrInt8
+	scanKindPtrInt16
+	scanKindPtrInt32
+	scanKindPtrInt64
+	scanKindPtrUint
+	scanKindPtrUint8
+	scanKindPtrUint16
+	scanKindPtrUint32
+	scanKindPtrUint64
+	scanKindPtrFloat32
+	scanKindPtrFloat64
+	scanKindPtrBool
+	scanKindPtrTime
 	scanKindScanner
 )
 
 var (
 	sqlScannerType  = reflect.TypeFor[sql.Scanner]()
 	bytesSliceType  = reflect.TypeFor[[]byte]()
+	stringSliceType = reflect.TypeFor[[]string]()
+	timeStructType  = reflect.TypeFor[time.Time]()
 	discardScanPtr  = &discardScanner{}
 	structPlanCache sync.Map // map[reflect.Type]*typeScanPlans
 )
+
+// parseStringSliceBytes decodes a DB-encoded []string (JSON array `["a","b"]` or CSV `a,b`) with minimal allocations.
+func parseStringSliceBytes(data []byte) []string {
+	s := strings.TrimSpace(unsafe.String(unsafe.SliceData(data), len(data)))
+	if s == "" || s == "[]" || s == "null" {
+		return nil
+	}
+	if len(s) >= 2 && s[0] == '[' && s[len(s)-1] == ']' {
+		// Fast path for unescaped JSON string arrays (99% of cases, avoids encoding/json reflection).
+		if strings.IndexByte(s, '\\') < 0 {
+			inner := strings.TrimSpace(s[1 : len(s)-1])
+			if inner == "" {
+				return nil
+			}
+			n := strings.Count(inner, ",") + 1
+			out := make([]string, 0, n)
+			i := 0
+			ok := true
+			for i < len(inner) {
+				for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t' || inner[i] == '\n' || inner[i] == '\r') {
+					i++
+				}
+				if i >= len(inner) || inner[i] != '"' {
+					ok = false
+					break
+				}
+				i++
+				start := i
+				for i < len(inner) && inner[i] != '"' {
+					i++
+				}
+				if i >= len(inner) {
+					ok = false
+					break
+				}
+				out = append(out, string([]byte(inner[start:i])))
+				i++
+				for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t' || inner[i] == '\n' || inner[i] == '\r') {
+					i++
+				}
+				if i < len(inner) {
+					if inner[i] != ',' {
+						ok = false
+						break
+					}
+					i++
+				}
+			}
+			if ok {
+				return out
+			}
+		}
+		var out []string
+		if err := json.Unmarshal(data, &out); err == nil {
+			return out
+		}
+	}
+	n := strings.Count(s, ",") + 1
+	out := make([]string, 0, n)
+	for {
+		part, rest, found := strings.Cut(s, ",")
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, string([]byte(part)))
+		}
+		if !found {
+			break
+		}
+		s = rest
+	}
+	return out
+}
 
 type discardScanner struct{}
 
@@ -399,6 +491,171 @@ func (c *directScanCell) Scan(src any) error {
 		default:
 			return fmt.Errorf("korm: cannot scan %T into []byte", src)
 		}
+
+	case scanKindTime:
+		switch v := src.(type) {
+		case time.Time:
+			*(*time.Time)(c.ptr) = v
+		case int64:
+			*(*time.Time)(c.ptr) = time.Unix(v, 0).UTC()
+		case string:
+			if t, ok := parseFlexTime(v); ok {
+				*(*time.Time)(c.ptr) = t
+			}
+		case []byte:
+			if t, ok := parseFlexTime(string(v)); ok {
+				*(*time.Time)(c.ptr) = t
+			}
+		default:
+			return fmt.Errorf("korm: cannot scan %T into time.Time", src)
+		}
+		return nil
+
+	case scanKindStringSlice:
+		switch v := src.(type) {
+		case string:
+			*(*[]string)(c.ptr) = parseStringSliceBytes([]byte(v))
+		case []byte:
+			*(*[]string)(c.ptr) = parseStringSliceBytes(v)
+		default:
+			return fmt.Errorf("korm: cannot scan %T into []string", src)
+		}
+		return nil
+
+	case scanKindPtrString:
+		var tmp string
+		sub := directScanCell{ptr: unsafe.Pointer(&tmp), kind: scanKindString}
+		if err := sub.Scan(src); err != nil {
+			return err
+		}
+		*(*(*string))(c.ptr) = &tmp
+		return nil
+
+	case scanKindPtrInt:
+		var tmp int
+		sub := directScanCell{ptr: unsafe.Pointer(&tmp), kind: scanKindInt}
+		if err := sub.Scan(src); err != nil {
+			return err
+		}
+		*(*(*int))(c.ptr) = &tmp
+		return nil
+
+	case scanKindPtrInt8:
+		var tmp int8
+		sub := directScanCell{ptr: unsafe.Pointer(&tmp), kind: scanKindInt8}
+		if err := sub.Scan(src); err != nil {
+			return err
+		}
+		*(*(*int8))(c.ptr) = &tmp
+		return nil
+
+	case scanKindPtrInt16:
+		var tmp int16
+		sub := directScanCell{ptr: unsafe.Pointer(&tmp), kind: scanKindInt16}
+		if err := sub.Scan(src); err != nil {
+			return err
+		}
+		*(*(*int16))(c.ptr) = &tmp
+		return nil
+
+	case scanKindPtrInt32:
+		var tmp int32
+		sub := directScanCell{ptr: unsafe.Pointer(&tmp), kind: scanKindInt32}
+		if err := sub.Scan(src); err != nil {
+			return err
+		}
+		*(*(*int32))(c.ptr) = &tmp
+		return nil
+
+	case scanKindPtrInt64:
+		var tmp int64
+		sub := directScanCell{ptr: unsafe.Pointer(&tmp), kind: scanKindInt64}
+		if err := sub.Scan(src); err != nil {
+			return err
+		}
+		*(*(*int64))(c.ptr) = &tmp
+		return nil
+
+	case scanKindPtrUint:
+		var tmp uint
+		sub := directScanCell{ptr: unsafe.Pointer(&tmp), kind: scanKindUint}
+		if err := sub.Scan(src); err != nil {
+			return err
+		}
+		*(*(*uint))(c.ptr) = &tmp
+		return nil
+
+	case scanKindPtrUint8:
+		var tmp uint8
+		sub := directScanCell{ptr: unsafe.Pointer(&tmp), kind: scanKindUint8}
+		if err := sub.Scan(src); err != nil {
+			return err
+		}
+		*(*(*uint8))(c.ptr) = &tmp
+		return nil
+
+	case scanKindPtrUint16:
+		var tmp uint16
+		sub := directScanCell{ptr: unsafe.Pointer(&tmp), kind: scanKindUint16}
+		if err := sub.Scan(src); err != nil {
+			return err
+		}
+		*(*(*uint16))(c.ptr) = &tmp
+		return nil
+
+	case scanKindPtrUint32:
+		var tmp uint32
+		sub := directScanCell{ptr: unsafe.Pointer(&tmp), kind: scanKindUint32}
+		if err := sub.Scan(src); err != nil {
+			return err
+		}
+		*(*(*uint32))(c.ptr) = &tmp
+		return nil
+
+	case scanKindPtrUint64:
+		var tmp uint64
+		sub := directScanCell{ptr: unsafe.Pointer(&tmp), kind: scanKindUint64}
+		if err := sub.Scan(src); err != nil {
+			return err
+		}
+		*(*(*uint64))(c.ptr) = &tmp
+		return nil
+
+	case scanKindPtrFloat32:
+		var tmp float32
+		sub := directScanCell{ptr: unsafe.Pointer(&tmp), kind: scanKindFloat32}
+		if err := sub.Scan(src); err != nil {
+			return err
+		}
+		*(*(*float32))(c.ptr) = &tmp
+		return nil
+
+	case scanKindPtrFloat64:
+		var tmp float64
+		sub := directScanCell{ptr: unsafe.Pointer(&tmp), kind: scanKindFloat64}
+		if err := sub.Scan(src); err != nil {
+			return err
+		}
+		*(*(*float64))(c.ptr) = &tmp
+		return nil
+
+	case scanKindPtrBool:
+		var tmp bool
+		sub := directScanCell{ptr: unsafe.Pointer(&tmp), kind: scanKindBool}
+		if err := sub.Scan(src); err != nil {
+			return err
+		}
+		*(*(*bool))(c.ptr) = &tmp
+		return nil
+
+	case scanKindPtrTime:
+		var tmp time.Time
+		sub := directScanCell{ptr: unsafe.Pointer(&tmp), kind: scanKindTime}
+		if err := sub.Scan(src); err != nil {
+			return err
+		}
+		*(*(*time.Time))(c.ptr) = &tmp
+		return nil
 	}
 	return nil
 }
@@ -669,11 +926,58 @@ func buildStructScanPlan(baseType reflect.Type, columns []string) *structScanPla
 }
 
 func classifyFieldType(t reflect.Type) (scanKind, bool) {
+	if t == timeStructType {
+		return scanKindTime, true
+	}
 	if reflect.PointerTo(t).Implements(sqlScannerType) {
 		return scanKindScanner, true
 	}
 	if t == bytesSliceType {
 		return scanKindBytes, true
+	}
+	if t == stringSliceType {
+		return scanKindStringSlice, true
+	}
+	if t.Kind() == reflect.Pointer {
+		et := t.Elem()
+		if et == timeStructType {
+			return scanKindPtrTime, true
+		}
+		if et.PkgPath() != "" {
+			return 0, false
+		}
+		switch et.Kind() {
+		case reflect.String:
+			return scanKindPtrString, true
+		case reflect.Int:
+			return scanKindPtrInt, true
+		case reflect.Int8:
+			return scanKindPtrInt8, true
+		case reflect.Int16:
+			return scanKindPtrInt16, true
+		case reflect.Int32:
+			return scanKindPtrInt32, true
+		case reflect.Int64:
+			return scanKindPtrInt64, true
+		case reflect.Uint:
+			return scanKindPtrUint, true
+		case reflect.Uint8:
+			return scanKindPtrUint8, true
+		case reflect.Uint16:
+			return scanKindPtrUint16, true
+		case reflect.Uint32:
+			return scanKindPtrUint32, true
+		case reflect.Uint64:
+			return scanKindPtrUint64, true
+		case reflect.Float32:
+			return scanKindPtrFloat32, true
+		case reflect.Float64:
+			return scanKindPtrFloat64, true
+		case reflect.Bool:
+			return scanKindPtrBool, true
+		default:
+			return 0, false
+		}
 	}
 	// Only handle built-in unnamed primitive types directly; named/custom types fall back to kstrct.Fill.
 	if t.PkgPath() != "" {

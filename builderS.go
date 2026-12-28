@@ -234,6 +234,12 @@ func (b *BuilderS[T]) Insert(model *T) (int, error) {
 		if b.debug {
 			lg.InfoC("debug", "stat", b.statement, "args", newvalues)
 		}
+		if id64, handled, derr := execInsertDirect(b.ctx, b.db, b.statement, newvalues...); handled {
+			if derr != nil {
+				return 0, derr
+			}
+			return int(id64), nil
+		}
 		if b.ctx != nil {
 			res, err = b.db.Conn.ExecContext(b.ctx, b.statement, newvalues...)
 		} else {
@@ -251,6 +257,15 @@ func (b *BuilderS[T]) Insert(model *T) (int, error) {
 		var id int
 		if b.debug {
 			lg.InfoC("debug", "stat", b.statement+" RETURNING "+t.Pk, "args", newvalues)
+		}
+		if b.db.binPool != nil {
+			if id64, handled, derr := queryBinaryOne[int64](b.ctx, b.db, b.statement+" RETURNING "+t.Pk, newvalues); handled {
+				if derr != nil {
+					return 0, derr
+				}
+				flushCache()
+				return int(id64), nil
+			}
 		}
 		if b.ctx != nil {
 			err = b.db.Conn.QueryRowContext(b.ctx, b.statement+" RETURNING "+t.Pk, newvalues...).Scan(&id)
@@ -380,28 +395,48 @@ func (b *BuilderS[T]) InsertR(model *T) (T, error) {
 	}
 	var id int
 	if b.db.Dialect != POSTGRES {
-		var res sql.Result
-		if b.ctx != nil {
-			res, err = b.db.Conn.ExecContext(b.ctx, b.statement, newvalues...)
+		if id64, handled, derr := execInsertDirect(b.ctx, b.db, b.statement, newvalues...); handled {
+			if derr != nil {
+				return *new(T), derr
+			}
+			id = int(id64)
 		} else {
-			res, err = b.db.Conn.Exec(b.statement, newvalues...)
+			var res sql.Result
+			if b.ctx != nil {
+				res, err = b.db.Conn.ExecContext(b.ctx, b.statement, newvalues...)
+			} else {
+				res, err = b.db.Conn.Exec(b.statement, newvalues...)
+			}
+			if err != nil {
+				return *new(T), err
+			}
+			rows, err := res.LastInsertId()
+			if err != nil {
+				return *new(T), err
+			}
+			id = int(rows)
 		}
-		if err != nil {
-			return *new(T), err
-		}
-		rows, err := res.LastInsertId()
-		if err != nil {
-			return *new(T), err
-		}
-		id = int(rows)
 	} else {
-		if b.ctx != nil {
-			err = b.db.Conn.QueryRowContext(b.ctx, b.statement+" RETURNING "+t.Pk, newvalues...).Scan(&id)
-		} else {
-			err = b.db.Conn.QueryRow(b.statement+" RETURNING "+t.Pk, newvalues...).Scan(&id)
+		handled := false
+		if b.db.binPool != nil {
+			if id64, ok, derr := queryBinaryOne[int64](b.ctx, b.db, b.statement+" RETURNING "+t.Pk, newvalues); ok {
+				handled = true
+				if derr != nil {
+					return *new(T), derr
+				}
+				flushCache()
+				id = int(id64)
+			}
 		}
-		if err != nil {
-			return *new(T), err
+		if !handled {
+			if b.ctx != nil {
+				err = b.db.Conn.QueryRowContext(b.ctx, b.statement+" RETURNING "+t.Pk, newvalues...).Scan(&id)
+			} else {
+				err = b.db.Conn.QueryRow(b.statement+" RETURNING "+t.Pk, newvalues...).Scan(&id)
+			}
+			if err != nil {
+				return *new(T), err
+			}
 		}
 	}
 	m, err := Model[T]().Database(b.db.Name).Where(t.Pk+"=?", id).One()
@@ -772,6 +807,10 @@ func (b *BuilderS[T]) Set(query string, args ...any) (int, error) {
 		lg.InfoC("debug", "stat", b.statement, "args", args)
 	}
 
+	if aff, handled, err := execDirect(b.ctx, b.db, b.statement, args...); handled {
+		return int(aff), err
+	}
+
 	var (
 		res sql.Result
 		err error
@@ -825,6 +864,10 @@ func (b *BuilderS[T]) SetM(data map[string]any) (int, error) {
 		lg.InfoC("debug", "statement", b.statement, "args", args)
 	}
 
+	if aff, handled, err := execDirect(b.ctx, b.db, b.statement, args...); handled {
+		return int(aff), err
+	}
+
 	var res sql.Result
 	var err error
 	if b.ctx != nil {
@@ -869,6 +912,10 @@ func (b *BuilderS[T]) Delete() (int, error) {
 	AdaptPlaceholdersToDialect(&b.statement, b.db.Dialect)
 	if b.debug {
 		lg.InfoC("debug", "stat", b.statement, "args", b.args)
+	}
+
+	if aff, handled, err := execDirect(b.ctx, b.db, b.statement, b.args...); handled {
+		return int(aff), err
 	}
 
 	var res sql.Result
@@ -1457,6 +1504,27 @@ func (b *BuilderS[T]) QuerySNamed(statement string, args map[string]any, unsafe 
 			}
 		}
 	}
+	if b.db.binPool != nil && (len(unsafe) == 0 || !unsafe[0]) {
+		if res, handled, derr := queryBinarySlice[T](b.ctx, b.db, query, newargs, false, false); handled {
+			if derr != nil {
+				return nil, derr
+			}
+			if len(res) == 0 {
+				return nil, ErrNoData
+			}
+			if useCache && !b.nocache {
+				if v, ok := caches.Get(cacheKey); ok {
+					v.Set(c, res)
+					caches.Set(cacheKey, v)
+				} else {
+					vv := kmap.New[dbCache, any]()
+					vv.Set(c, res)
+					caches.Set(cacheKey, vv)
+				}
+			}
+			return res, nil
+		}
+	}
 	var rows *sql.Rows
 	var err error
 	if b.ctx != nil {
@@ -1589,6 +1657,27 @@ func (b *BuilderS[T]) QueryS(statement string, args ...any) ([]T, error) {
 			if t.Name == b.tableName {
 				pk = t.Pk
 			}
+		}
+	}
+	if b.db.binPool != nil {
+		if res, handled, derr := queryBinarySlice[T](b.ctx, b.db, statement, args, false, false); handled {
+			if derr != nil {
+				return nil, derr
+			}
+			if len(res) == 0 {
+				return nil, ErrNoData
+			}
+			if useCache && !b.nocache {
+				if v, ok := caches.Get(cacheKey); ok {
+					v.Set(c, res)
+					caches.Set(cacheKey, v)
+				} else {
+					vv := kmap.New[dbCache, any]()
+					vv.Set(c, res)
+					caches.Set(cacheKey, vv)
+				}
+			}
+			return res, nil
 		}
 	}
 	var rows *sql.Rows
@@ -1737,23 +1826,28 @@ func (b *BuilderS[T]) One() (T, error) {
 	if b.debug {
 		lg.InfoC("debug", "stat", b.statement, "args", b.args)
 	}
-	model, err := Select[T]().Database(b.db.Name).Query(b.statement, b.args...)
+	sel := Select[T]().Database(b.db.Name)
+	if b.nocache {
+		sel = sel.NoCache()
+	}
+	if b.ctx != nil {
+		sel = sel.Ctx(b.ctx)
+	}
+	item, err := sel.One(b.statement, b.args...)
 	if err != nil {
 		return *new(T), err
-	} else if len(model) == 0 {
-		return *new(T), ErrNoData
 	}
 	if useCache && !b.nocache {
 		if v, ok := caches.Get(cacheKey); ok {
-			v.Set(c, model[0])
+			v.Set(c, item)
 			caches.Set(cacheKey, v)
 		} else {
 			new := kmap.New[dbCache, any]()
-			new.Set(c, model[0])
+			new.Set(c, item)
 			caches.Set(cacheKey, new)
 		}
 	}
-	return model[0], nil
+	return item, nil
 }
 
 func (b *BuilderS[T]) Trace() *BuilderS[T] {

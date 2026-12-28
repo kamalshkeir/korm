@@ -1,6 +1,7 @@
 package korm
 
 import (
+	"reflect"
 	"strings"
 	"unicode"
 
@@ -119,6 +120,15 @@ func LinkModel[T any](to_table_name string, dbName ...string) {
 			Pk:         pk,
 		}
 		db.Tables = append(db.Tables, te)
+		// Pre-warm the compiled struct scan plan for this model at startup and warn if a user model falls back.
+		if rt := reflect.TypeFor[T](); rt.Kind() == reflect.Struct {
+			_ = getStructScanPlan(rt, te.Columns)
+			if !strings.HasPrefix(to_table_name, "_") {
+				if reason := directBinaryFallbackReason(rt, te.Columns); reason != "" {
+					lg.Warn("model fallback from direct binary fast path", "model", rt.Name(), "table", to_table_name, "reason", reason)
+				}
+			}
+		}
 
 		if to_table_name != "_tables_infos" {
 			// insert tables infos into db

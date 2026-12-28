@@ -41,12 +41,57 @@ var TablesView = func(c *ksmux.Context) {
 	})
 }
 
+type tableGetAllPayload struct {
+	DbType         string                      `json:"dbType"`
+	Table          string                      `json:"table"`
+	Rows           []map[string]any            `json:"rows"`
+	Total          int64                       `json:"total"`
+	DbColumns      map[string]string           `json:"dbcolumns"`
+	Columns        map[string]string           `json:"columns"`
+	Pk             string                      `json:"pk"`
+	Fkeys          map[string][]any            `json:"fkeys"`
+	FkeysModels    map[string][]map[string]any `json:"fkeysModels"`
+	ColumnsOrdered []string                    `json:"columnsOrdered"`
+}
+
+type tableGetAllResp struct {
+	Success tableGetAllPayload `json:"success"`
+}
+
+type allModelsSearchResp struct {
+	Table       string                      `json:"table"`
+	Rows        []map[string]any            `json:"rows"`
+	Cols        []string                    `json:"cols"`
+	Types       map[string]string           `json:"types"`
+	Fkeys       map[string][]any            `json:"fkeys"`
+	FkeysModels map[string][]map[string]any `json:"fkeysModels"`
+	Total       int64                       `json:"total"`
+}
+
+type bulkDeleteResp struct {
+	Success string `json:"success"`
+	Ids     []uint `json:"ids"`
+}
+
+type createModelResp struct {
+	Success  string         `json:"success"`
+	Inserted map[string]any `json:"inserted"`
+}
+
+type updateRowResp struct {
+	Success map[string]any `json:"success"`
+}
+
+type tableSeedResp struct {
+	Success  bool   `json:"success"`
+	Inserted int    `json:"inserted"`
+	Table    string `json:"table"`
+}
+
 var TableGetAll = func(c *ksmux.Context) {
 	model := c.Param("model")
 	if model == "" {
-		c.Json(map[string]any{
-			"error": "Error: No model given in params",
-		})
+		c.Json(jsonErrorResp{Error: "Error: No model given in params"})
 		return
 	}
 	dbMem, _ := GetMemoryDatabase(defaultDB)
@@ -133,31 +178,27 @@ var TableGetAll = func(c *ksmux.Context) {
 		if t != nil {
 			ccc = t.Columns
 		}
-
-		data := map[string]any{
-			"dbType":         dbMem.Dialect,
-			"table":          model,
-			"rows":           rows,
-			"total":          total,
-			"dbcolumns":      dbCols,
-			"pk":             idString,
-			"fkeys":          mmfkeys,
-			"fkeysModels":    mmfkeysModels,
-			"columnsOrdered": ccc,
-		}
+		colTypes := dbCols
 		if t != nil {
-			data["columns"] = t.ModelTypes
-		} else {
-			data["columns"] = dbCols
+			colTypes = t.ModelTypes
 		}
-		c.Json(map[string]any{
-			"success": data,
+		c.Json(tableGetAllResp{
+			Success: tableGetAllPayload{
+				DbType:         dbMem.Dialect,
+				Table:          model,
+				Rows:           rows,
+				Total:          total,
+				DbColumns:      dbCols,
+				Columns:        colTypes,
+				Pk:             idString,
+				Fkeys:          mmfkeys,
+				FkeysModels:    mmfkeysModels,
+				ColumnsOrdered: ccc,
+			},
 		})
 	} else {
 		lg.ErrorC("table not found", "table", model)
-		c.Status(404).Json(map[string]any{
-			"error": "table not found",
-		})
+		c.Status(404).Json(jsonErrorResp{Error: "table not found"})
 	}
 }
 
@@ -173,9 +214,7 @@ type allModelsGetData struct {
 var AllModelsGet = func(c *ksmux.Context) {
 	model := c.Param("model")
 	if model == "" {
-		c.Json(map[string]any{
-			"error": "Error: No model given in params",
-		})
+		c.Json(jsonErrorResp{Error: "Error: No model given in params"})
 		return
 	}
 
@@ -231,9 +270,7 @@ func countRows(dbName, table string) int {
 var AllModelsSearch = func(c *ksmux.Context) {
 	model := c.Param("model")
 	if model == "" {
-		c.Json(map[string]any{
-			"error": "Error: No model given in params",
-		})
+		c.Json(jsonErrorResp{Error: "Error: No model given in params"})
 		return
 	}
 
@@ -246,9 +283,7 @@ var AllModelsSearch = func(c *ksmux.Context) {
 				blder.Where(v)
 			}
 		} else {
-			c.Json(map[string]any{
-				"error": "Error: No query given in body",
-			})
+			c.Json(jsonErrorResp{Error: "Error: No query given in body"})
 			return
 		}
 	}
@@ -256,9 +291,7 @@ var AllModelsSearch = func(c *ksmux.Context) {
 	oB := ""
 	t, err := GetMemoryTable(model, defaultDB)
 	if lg.CheckError(err) {
-		c.Json(map[string]any{
-			"error": err,
-		})
+		c.Json(jsonErrorResp{Error: err.Error()})
 		return
 	}
 
@@ -316,9 +349,7 @@ var AllModelsSearch = func(c *ksmux.Context) {
 	data, err := blder.All()
 	if err != nil {
 		if err != ErrNoData {
-			c.Status(http.StatusBadRequest).Json(map[string]any{
-				"error": err.Error(),
-			})
+			c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: err.Error()})
 			return
 		}
 		data = []map[string]any{}
@@ -337,14 +368,14 @@ var AllModelsSearch = func(c *ksmux.Context) {
 		total = totalRows[0]
 	}
 
-	c.Json(map[string]any{
-		"table":       model,
-		"rows":        data,
-		"cols":        t.Columns,
-		"types":       t.ModelTypes,
-		"fkeys":       mmfkeys,
-		"fkeysModels": mmfkeysModels,
-		"total":       total,
+	c.Json(allModelsSearchResp{
+		Table:       model,
+		Rows:        data,
+		Cols:        t.Columns,
+		Types:       t.ModelTypes,
+		Fkeys:       mmfkeys,
+		FkeysModels: mmfkeysModels,
+		Total:       total,
 	})
 }
 
@@ -360,9 +391,7 @@ var BulkDeleteRowPost = func(c *ksmux.Context) {
 	idString := "id"
 	t, err := GetMemoryTable(data.Table, defaultDB)
 	if err != nil {
-		c.Status(404).Json(map[string]any{
-			"error": "table not found",
-		})
+		c.Status(404).Json(jsonErrorResp{Error: "table not found"})
 		return
 	}
 	if t.Pk != "" && t.Pk != "id" {
@@ -371,9 +400,7 @@ var BulkDeleteRowPost = func(c *ksmux.Context) {
 	rowsToDelete, _ := Table(data.Table).Database(defaultDB).Where(idString+" IN (?)", data.Ids).All()
 	_, err = Table(data.Table).Database(defaultDB).Where(idString+" IN (?)", data.Ids).Delete()
 	if lg.CheckError(err) {
-		c.Status(http.StatusBadRequest).Json(map[string]any{
-			"error": err.Error(),
-		})
+		c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: err.Error()})
 		return
 	}
 
@@ -382,9 +409,9 @@ var BulkDeleteRowPost = func(c *ksmux.Context) {
 		RecordAudit(defaultDB, data.Table, fmt.Sprint(r[idString]), "delete", r, nil, username)
 	}
 
-	c.Json(map[string]any{
-		"success": "DELETED WITH SUCCESS",
-		"ids":     data.Ids,
+	c.Json(bulkDeleteResp{
+		Success: "DELETED WITH SUCCESS",
+		Ids:     data.Ids,
 	})
 }
 
@@ -402,9 +429,7 @@ var CreateModelView = func(c *ksmux.Context) {
 			m[key] = hash
 		case "email":
 			if !IsValidEmail(val[0]) {
-				c.Json(map[string]any{
-					"error": "email not valid",
-				})
+				c.Json(jsonErrorResp{Error: "email not valid"})
 				return
 			}
 			m[key] = val[0]
@@ -431,9 +456,7 @@ var CreateModelView = func(c *ksmux.Context) {
 	inserted, err := Table(model).Database(defaultDB).InsertR(m)
 	if err != nil {
 		lg.ErrorC("CreateModelView error", "err", err)
-		c.Status(http.StatusBadRequest).Json(map[string]any{
-			"error": err.Error(),
-		})
+		c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: err.Error()})
 		return
 	}
 
@@ -444,9 +467,7 @@ var CreateModelView = func(c *ksmux.Context) {
 	}
 	pathUploaded, formName, err := handleFilesUpload(files, data["table"][0], fmt.Sprintf("%v", inserted[idString]), c, idString)
 	if err != nil {
-		c.Status(http.StatusBadRequest).Json(map[string]any{
-			"error": err.Error(),
-		})
+		c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: err.Error()})
 		return
 	}
 	if len(pathUploaded) > 0 {
@@ -456,9 +477,9 @@ var CreateModelView = func(c *ksmux.Context) {
 	createUsername := getContextUser(c)
 	RecordAudit(defaultDB, data["table"][0], fmt.Sprint(inserted[idString]), "insert", nil, inserted, createUsername)
 
-	c.Json(map[string]any{
-		"success":  "Done !",
-		"inserted": inserted,
+	c.Json(createModelResp{
+		Success:  "Done !",
+		Inserted: inserted,
 	})
 }
 
@@ -479,18 +500,14 @@ var UpdateRowPost = func(c *ksmux.Context) {
 	}
 	_, _, err := handleFilesUpload(files, data["table"][0], id, c, idString)
 	if err != nil {
-		c.Status(http.StatusBadRequest).Json(map[string]any{
-			"error": err.Error(),
-		})
+		c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: err.Error()})
 		return
 	}
 
 	modelDB, err := Table(data["table"][0]).Database(defaultDB).Where(idString+" = ?", id).One()
 
 	if err != nil {
-		c.Status(http.StatusBadRequest).Json(map[string]any{
-			"error": err.Error(),
-		})
+		c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: err.Error()})
 		return
 	}
 
@@ -534,9 +551,7 @@ var UpdateRowPost = func(c *ksmux.Context) {
 	if s != "" {
 		_, err := Table(data["table"][0]).Database(defaultDB).Where(idString+" = ?", id).Set(s, values...)
 		if err != nil {
-			c.Status(http.StatusBadRequest).Json(map[string]any{
-				"error": err.Error(),
-			})
+			c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: err.Error()})
 			return
 		}
 	}
@@ -569,9 +584,7 @@ var UpdateRowPost = func(c *ksmux.Context) {
 	updateUsername := getContextUser(c)
 	RecordAudit(defaultDB, data["table"][0], id, "update", modelDB, ret, updateUsername)
 
-	c.Json(map[string]any{
-		"success": ret,
-	})
+	c.Json(updateRowResp{Success: ret})
 }
 
 func handleFilesUpload(files map[string][]*multipart.FileHeader, model string, id string, c *ksmux.Context, pkKey string) (uploadedPath []string, formName []string, err error) {
@@ -619,32 +632,22 @@ var DropTablePost = func(c *ksmux.Context) {
 		if t, ok := data["table"].(string); ok {
 			_, err := Table(t).Database(defaultDB).Drop()
 			if lg.CheckError(err) {
-				c.Status(http.StatusBadRequest).Json(map[string]any{
-					"error": err.Error(),
-				})
+				c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: err.Error()})
 				return
 			}
 		} else {
-			c.Status(http.StatusBadRequest).Json(map[string]any{
-				"error": "expecting 'table' to be string",
-			})
+			c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: "expecting 'table' to be string"})
 		}
 	} else {
-		c.Status(http.StatusBadRequest).Json(map[string]any{
-			"error": "missing 'table' in body request",
-		})
+		c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: "missing 'table' in body request"})
 	}
-	c.Json(map[string]any{
-		"success": fmt.Sprintf("table %s Deleted !", data["table"]),
-	})
+	c.Json(jsonSuccessMsgResp{Success: fmt.Sprintf("table %s Deleted !", data["table"])})
 }
 
 var ExportView = func(c *ksmux.Context) {
 	table := c.Param("table")
 	if table == "" {
-		c.Status(http.StatusBadRequest).Json(map[string]any{
-			"error": "no param table found",
-		})
+		c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: "no param table found"})
 		return
 	}
 	data, err := Table(table).Database(defaultDB).All()
@@ -659,9 +662,7 @@ var ExportView = func(c *ksmux.Context) {
 var ExportCSVView = func(c *ksmux.Context) {
 	table := c.Param("table")
 	if table == "" {
-		c.Status(http.StatusBadRequest).Json(map[string]any{
-			"error": "no param table found",
-		})
+		c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: "no param table found"})
 		return
 	}
 	data, err := Table(table).Database(defaultDB).All()
@@ -718,24 +719,18 @@ var ImportView = func(c *ksmux.Context) {
 	// get table name
 	table := c.Request.FormValue("table")
 	if table == "" {
-		c.Status(http.StatusBadRequest).Json(map[string]any{
-			"error": "no table !",
-		})
+		c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: "no table !"})
 		return
 	}
 	t, err := GetMemoryTable(table, defaultDB)
 	if lg.CheckError(err) {
-		c.Status(http.StatusBadRequest).Json(map[string]any{
-			"error": err.Error(),
-		})
+		c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: err.Error()})
 		return
 	}
 	// upload file and return bytes of file
 	fname, dataBytes, err := c.UploadFile("thefile", "backup", "json", "csv")
 	if lg.CheckError(err) {
-		c.Status(http.StatusBadRequest).Json(map[string]any{
-			"error": err.Error(),
-		})
+		c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: err.Error()})
 		return
 	}
 	isCsv := strings.HasSuffix(fname, ".csv")
@@ -760,9 +755,7 @@ var ImportView = func(c *ksmux.Context) {
 		reader := csv.NewReader(bytes.NewReader(dataBytes))
 		lines, err := reader.ReadAll()
 		if lg.CheckError(err) {
-			c.Status(http.StatusBadRequest).Json(map[string]any{
-				"error": err.Error(),
-			})
+			c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: err.Error()})
 			return
 		}
 
@@ -776,9 +769,7 @@ var ImportView = func(c *ksmux.Context) {
 	} else {
 		err := json.Unmarshal(dataBytes, &list_map)
 		if lg.CheckError(err) {
-			c.Status(http.StatusBadRequest).Json(map[string]any{
-				"error": err.Error(),
-			})
+			c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: err.Error()})
 			return
 		}
 	}
@@ -792,21 +783,17 @@ var ImportView = func(c *ksmux.Context) {
 		}
 	}
 	if len(retErr) > 0 {
-		c.Json(map[string]any{
-			"success": "some data could not be added, " + errors.Join(retErr...).Error(),
-		})
+		c.Json(jsonSuccessMsgResp{Success: "some data could not be added, " + errors.Join(retErr...).Error()})
 		return
 	}
 
-	c.Json(map[string]any{
-		"success": "Import Done , you can see uploaded backups at ./" + mediaDir + "/backup folder",
-	})
+	c.Json(jsonSuccessMsgResp{Success: "Import Done , you can see uploaded backups at ./" + mediaDir + "/backup folder"})
 }
 
 var TableSeedPOST = func(c *ksmux.Context) {
 	tableName := c.Param("model")
 	if tableName == "" {
-		c.Status(400).Json(map[string]any{"success": false, "error": "table parameter required"})
+		c.Status(400).Json(jsonSuccessErrorResp{Success: false, Error: "table parameter required"})
 		return
 	}
 
@@ -825,7 +812,7 @@ var TableSeedPOST = func(c *ksmux.Context) {
 
 	colTypes, cols := GetAllColumnsTypes(tableName, defaultDB)
 	if len(cols) == 0 {
-		c.Status(404).Json(map[string]any{"success": false, "error": "table not found or has no columns"})
+		c.Status(404).Json(jsonSuccessErrorResp{Success: false, Error: "table not found or has no columns"})
 		return
 	}
 
@@ -982,9 +969,9 @@ var TableSeedPOST = func(c *ksmux.Context) {
 		}
 	}
 
-	c.Json(map[string]any{
-		"success":  true,
-		"inserted": insertedCount,
-		"table":    tableName,
+	c.Json(tableSeedResp{
+		Success:  true,
+		Inserted: insertedCount,
+		Table:    tableName,
 	})
 }

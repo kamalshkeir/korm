@@ -541,6 +541,12 @@ func (b *BuilderM) Insert(rowData map[string]any) (int, error) {
 		if b.debug {
 			lg.InfoC("debug", "statement", b.statement, "args", values)
 		}
+		if id64, handled, derr := execInsertDirect(b.ctx, b.db, statement, values...); handled {
+			if derr != nil {
+				return 0, derr
+			}
+			return int(id64), nil
+		}
 		var res sql.Result
 		var err error
 		if b.ctx != nil {
@@ -560,6 +566,16 @@ func (b *BuilderM) Insert(rowData map[string]any) (int, error) {
 	} else {
 		if b.debug {
 			lg.InfoC("debug", "statement", statement+" RETURNING "+pk, "args", values)
+		}
+		if b.db.binPool != nil {
+			if id64, handled, derr := queryBinaryOne[int64](b.ctx, b.db, statement+" RETURNING "+pk, values); handled {
+				if derr != nil {
+					id = -1
+					return id, derr
+				}
+				flushCache()
+				return int(id64), nil
+			}
 		}
 		var err error
 		if b.ctx != nil {
@@ -671,31 +687,51 @@ func (b *BuilderM) InsertR(rowData map[string]any) (map[string]any, error) {
 	}
 	var id int
 	if b.db.Dialect != POSTGRES {
-		var res sql.Result
-		var err error
-		if b.ctx != nil {
-			res, err = b.db.Conn.ExecContext(b.ctx, statement, values...)
+		if id64, handled, derr := execInsertDirect(b.ctx, b.db, statement, values...); handled {
+			if derr != nil {
+				return nil, derr
+			}
+			id = int(id64)
 		} else {
-			res, err = b.db.Conn.Exec(statement, values...)
-		}
-		if err != nil {
-			return nil, err
-		}
-		rows, err := res.LastInsertId()
-		if err != nil {
-			id = -1
-		} else {
-			id = int(rows)
+			var res sql.Result
+			var err error
+			if b.ctx != nil {
+				res, err = b.db.Conn.ExecContext(b.ctx, statement, values...)
+			} else {
+				res, err = b.db.Conn.Exec(statement, values...)
+			}
+			if err != nil {
+				return nil, err
+			}
+			rows, err := res.LastInsertId()
+			if err != nil {
+				id = -1
+			} else {
+				id = int(rows)
+			}
 		}
 	} else {
-		var err error
-		if b.ctx != nil {
-			err = b.db.Conn.QueryRowContext(b.ctx, statement+" RETURNING "+pk, values...).Scan(&id)
-		} else {
-			err = b.db.Conn.QueryRow(statement+" RETURNING "+pk, values...).Scan(&id)
+		handled := false
+		if b.db.binPool != nil {
+			if id64, ok, derr := queryBinaryOne[int64](b.ctx, b.db, statement+" RETURNING "+pk, values); ok {
+				handled = true
+				if derr != nil {
+					return nil, derr
+				}
+				flushCache()
+				id = int(id64)
+			}
 		}
-		if err != nil {
-			return nil, err
+		if !handled {
+			var err error
+			if b.ctx != nil {
+				err = b.db.Conn.QueryRowContext(b.ctx, statement+" RETURNING "+pk, values...).Scan(&id)
+			} else {
+				err = b.db.Conn.QueryRow(statement+" RETURNING "+pk, values...).Scan(&id)
+			}
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	m, err := Table(b.tableName).Database(b.db.Name).Where(pk+"= ?", id).One()
@@ -875,6 +911,10 @@ func (b *BuilderM) Set(query string, args ...any) (int, error) {
 		lg.InfoC("debug", "statement", b.statement, "args", args)
 	}
 
+	if aff, handled, err := execDirect(b.ctx, b.db, b.statement, args...); handled {
+		return int(aff), err
+	}
+
 	var res sql.Result
 	var err error
 	if b.ctx != nil {
@@ -929,6 +969,10 @@ func (b *BuilderM) SetM(data map[string]any) (int, error) {
 		lg.InfoC("debug", "statement", b.statement, "args", args)
 	}
 
+	if aff, handled, err := execDirect(b.ctx, b.db, b.statement, args...); handled {
+		return int(aff), err
+	}
+
 	var res sql.Result
 	var err error
 	if b.ctx != nil {
@@ -975,6 +1019,10 @@ func (b *BuilderM) Delete() (int, error) {
 	AdaptPlaceholdersToDialect(&b.statement, b.db.Dialect)
 	if b.debug {
 		lg.InfoC("debug", "statement", b.statement, "args", b.args)
+	}
+
+	if aff, handled, err := execDirect(b.ctx, b.db, b.statement, b.args...); handled {
+		return int(aff), err
 	}
 
 	var res sql.Result
@@ -1359,11 +1407,29 @@ func (b *BuilderM) QueryM(statement string, args ...any) ([]map[string]any, erro
 	}
 	AdaptPlaceholdersToDialect(&statement, b.db.Dialect)
 	adaptTimeToUnixArgs(&args)
-	var rows *sql.Rows
-	var err error
 	if b.debug {
 		lg.Info("", "query", statement, "args", args)
 	}
+	if b.db.binPool != nil {
+		if listMap, handled, err := queryBinaryMaps(b.ctx, b.db, statement, b.selected, args); handled {
+			if err != nil {
+				return nil, err
+			}
+			if useCache && !b.nocache {
+				if v, ok := caches.Get(cacheKey); ok {
+					v.Set(c, listMap)
+					caches.Set(cacheKey, v)
+				} else {
+					vv := kmap.New[dbCache, any]()
+					vv.Set(c, listMap)
+					caches.Set(cacheKey, vv)
+				}
+			}
+			return listMap, nil
+		}
+	}
+	var rows *sql.Rows
+	var err error
 	if b.ctx != nil {
 		rows, err = b.db.Conn.QueryContext(b.ctx, statement, args...)
 	} else {
@@ -1480,6 +1546,24 @@ func (b *BuilderM) QueryMNamed(statement string, args map[string]any, unsafe ...
 		query, newargs, err = AdaptNamedParams(b.db.Dialect, statement, args)
 		if err != nil {
 			return nil, err
+		}
+	}
+	if b.db.binPool != nil && (len(unsafe) == 0 || !unsafe[0]) {
+		if listMap, handled, derr := queryBinaryMaps(b.ctx, b.db, query, b.selected, newargs); handled {
+			if derr != nil {
+				return nil, derr
+			}
+			if useCache && !b.nocache {
+				if v, ok := caches.Get(cacheKey); ok {
+					v.Set(c, listMap)
+					caches.Set(cacheKey, v)
+				} else {
+					vv := kmap.New[dbCache, any]()
+					vv.Set(c, listMap)
+					caches.Set(cacheKey, vv)
+				}
+			}
+			return listMap, nil
 		}
 	}
 	var rows *sql.Rows

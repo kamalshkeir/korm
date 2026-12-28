@@ -217,20 +217,37 @@ func tableSummaries(dbName string, entities []TableEntity) []TableSummary {
 	return summaries
 }
 
+type tablesListResp struct {
+	Success []TableSummary `json:"success"`
+}
+
+type tableRelationsResp struct {
+	Success map[string][]TableRelation `json:"success"`
+}
+
+type schemaGraphPayload struct {
+	Tables    []TableSummary             `json:"tables"`
+	Relations map[string][]TableRelation `json:"relations"`
+}
+
+type schemaGraphResp struct {
+	Success schemaGraphPayload `json:"success"`
+}
+
 // TablesListView returns a JSON summary of every table of the default database.
 // It powers the sidebar table tree and the command palette.
 var TablesListView = func(c *ksmux.Context) {
 	entities := schemaEntities(defaultDB)
-	c.Json(map[string]any{
-		"success": tableSummaries(defaultDB, entities),
+	c.Json(tablesListResp{
+		Success: tableSummaries(defaultDB, entities),
 	})
 }
 
 // TableRelationsView returns the JSON relation graph of the default database.
 var TableRelationsView = func(c *ksmux.Context) {
 	entities := schemaEntities(defaultDB)
-	c.Json(map[string]any{
-		"success": buildTableRelations(entities),
+	c.Json(tableRelationsResp{
+		Success: buildTableRelations(entities),
 	})
 }
 
@@ -238,10 +255,10 @@ var TableRelationsView = func(c *ksmux.Context) {
 // tables, relations and row counts.
 var SchemaGraphView = func(c *ksmux.Context) {
 	entities := schemaEntities(defaultDB)
-	c.Json(map[string]any{
-		"success": map[string]any{
-			"tables":    tableSummaries(defaultDB, entities),
-			"relations": buildTableRelations(entities),
+	c.Json(schemaGraphResp{
+		Success: schemaGraphPayload{
+			Tables:    tableSummaries(defaultDB, entities),
+			Relations: buildTableRelations(entities),
 		},
 	})
 }

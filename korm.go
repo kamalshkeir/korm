@@ -145,6 +145,7 @@ func New(dbType Dialect, dbName string, dbDriver driver.Driver, dbDSN ...string)
 		lg.ErrorC("make sure env is loaded", "dsn", dsn)
 		return err
 	}
+	effectiveMaxOpenConns := MaxOpenConns
 	if dbType == SQLITE {
 		// 1. Toujours activer les clés étrangères et le busy_timeout pour éviter "database is locked"
 		query := `PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;`
@@ -163,18 +164,19 @@ func New(dbType Dialect, dbName string, dbDriver driver.Driver, dbDSN ...string)
 			if !strings.Contains(options, "journal_mode=") {
 				query += " PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;"
 			}
-			conn.SetMaxOpenConns(10) // Performant
+			effectiveMaxOpenConns = 10 // Performant
 		} else {
 			// Mode "Safe" / Classique (DELETE, TRUNCATE, etc.)
-			conn.SetMaxOpenConns(1) // Sécurisé pour éviter "database is locked"
+			effectiveMaxOpenConns = 1 // Sécurisé pour éviter "database is locked"
 		}
+		conn.SetMaxOpenConns(effectiveMaxOpenConns)
 
 		_, err := conn.Exec(query)
 		if err != nil {
 			lg.ErrorC("failed to enable sqlite pragmas", "err", err)
 		}
 	} else {
-		conn.SetMaxOpenConns(MaxOpenConns)
+		conn.SetMaxOpenConns(effectiveMaxOpenConns)
 	}
 	dbFound := false
 	for _, dbb := range databases {
@@ -188,12 +190,21 @@ func New(dbType Dialect, dbName string, dbDriver driver.Driver, dbDSN ...string)
 	conn.SetConnMaxIdleTime(MaxIdleTime)
 
 	if !dbFound {
+		var binPool binaryPool
+		if opener, ok := dbDriver.(binaryDriverOpener); ok {
+			if rawPool, bpErr := opener.OpenDirectPool(dsn, effectiveMaxOpenConns); bpErr == nil {
+				if bp, ok := rawPool.(binaryPool); ok {
+					binPool = bp
+				}
+			}
+		}
 		databases = append(databases, DatabaseEntity{
 			Name:      dbName,
 			Conn:      conn,
 			Dialect:   dbType,
 			Tables:    []TableEntity{},
 			stmtCache: newPreparedStmtCache(defaultMaxPreparedStmts),
+			binPool:   binPool,
 		})
 	}
 	err = AutoMigrate[TablesInfos]("_tables_infos", dbName)
@@ -747,6 +758,7 @@ func Shutdown(dbNames ...string) error {
 		for i := range databases {
 			if SliceContains(dbNames, databases[i].Name) {
 				databases[i].closeStmtCache()
+				databases[i].closeBinaryPool()
 				if err := databases[i].Conn.Close(); err != nil {
 					return err
 				}
@@ -756,6 +768,7 @@ func Shutdown(dbNames ...string) error {
 	} else {
 		for i := range databases {
 			databases[i].closeStmtCache()
+			databases[i].closeBinaryPool()
 			if err := databases[i].Conn.Close(); err != nil {
 				return err
 			}
@@ -764,14 +777,23 @@ func Shutdown(dbNames ...string) error {
 	}
 }
 
+func isMultiStatementSQL(query string) bool {
+	return strings.Contains(strings.TrimRight(strings.TrimSpace(query), ";"), ";")
+}
+
 // Exec exec sql and return error if any
 func Exec(dbName, query string, args ...any) error {
-	conn := GetConnection(dbName)
-	if conn == nil {
+	db, err := GetMemoryDatabase(dbName)
+	if err != nil || db == nil || db.Conn == nil {
 		return errors.New("no connection found")
 	}
 	adaptTimeToUnixArgs(&args)
-	_, err := conn.Exec(query, args...)
+	if db.binPool != nil && !isMultiStatementSQL(query) {
+		if _, handled, derr := execDirect(context.Background(), db, query, args...); handled {
+			return derr
+		}
+	}
+	_, err = db.Conn.Exec(query, args...)
 	if err != nil {
 		return err
 	}
@@ -780,12 +802,17 @@ func Exec(dbName, query string, args ...any) error {
 
 // ExecContext exec sql and return error if any
 func ExecContext(ctx context.Context, dbName, query string, args ...any) error {
-	conn := GetConnection(dbName)
-	if conn == nil {
+	db, err := GetMemoryDatabase(dbName)
+	if err != nil || db == nil || db.Conn == nil {
 		return errors.New("no connection found")
 	}
 	adaptTimeToUnixArgs(&args)
-	_, err := conn.ExecContext(ctx, query, args...)
+	if db.binPool != nil && !isMultiStatementSQL(query) {
+		if _, handled, derr := execDirect(ctx, db, query, args...); handled {
+			return derr
+		}
+	}
+	_, err = db.Conn.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -794,17 +821,22 @@ func ExecContext(ctx context.Context, dbName, query string, args ...any) error {
 
 // ExecNamed exec named sql and return error if any
 func ExecNamed(query string, args map[string]any, dbName ...string) error {
-	db := databases[0]
+	db := &databases[0]
 	if len(dbName) > 0 && dbName[0] != "" {
 		dbb, err := GetMemoryDatabase(dbName[0])
 		if err != nil {
 			return errors.New("no connection found")
 		}
-		db = *dbb
+		db = dbb
 	}
 	q, newargs, err := AdaptNamedParams(db.Dialect, query, args)
 	if err != nil {
 		return err
+	}
+	if db.binPool != nil && !isMultiStatementSQL(q) {
+		if _, handled, derr := execDirect(context.Background(), db, q, newargs...); handled {
+			return derr
+		}
 	}
 	_, err = db.Conn.Exec(q, newargs...)
 	if err != nil {
@@ -815,17 +847,22 @@ func ExecNamed(query string, args map[string]any, dbName ...string) error {
 
 // ExecContextNamed exec named sql and return error if any
 func ExecContextNamed(ctx context.Context, query string, args map[string]any, dbName ...string) error {
-	db := databases[0]
+	db := &databases[0]
 	if len(dbName) > 0 && dbName[0] != "" {
 		dbb, err := GetMemoryDatabase(dbName[0])
 		if err != nil {
 			return errors.New("no connection found")
 		}
-		db = *dbb
+		db = dbb
 	}
 	q, newargs, err := AdaptNamedParams(db.Dialect, query, args)
 	if err != nil {
 		return err
+	}
+	if db.binPool != nil && !isMultiStatementSQL(q) {
+		if _, handled, derr := execDirect(ctx, db, q, newargs...); handled {
+			return derr
+		}
 	}
 	_, err = db.Conn.ExecContext(ctx, q, newargs...)
 	if err != nil {

@@ -49,6 +49,7 @@ type DatabaseEntity struct {
 	Dialect   string
 	Conn      *sql.DB
 	stmtCache *preparedStmtCache
+	binPool   binaryPool
 }
 
 type dbCache struct {

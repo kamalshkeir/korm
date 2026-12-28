@@ -339,19 +339,19 @@ var MCPSSEHandler = func(c *ksmux.Context) {
 var MCPMessageHandler = func(c *ksmux.Context) {
 	sessionID := c.Request.URL.Query().Get("session_id")
 	if sessionID == "" {
-		c.Status(400).Json(map[string]string{"error": "missing session_id"})
+		c.Status(400).Json(jsonErrorResp{Error: "missing session_id"})
 		return
 	}
 
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil || len(body) == 0 {
-		c.Status(400).Json(map[string]string{"error": "empty body"})
+		c.Status(400).Json(jsonErrorResp{Error: "empty body"})
 		return
 	}
 
 	var req MCPRequest
 	if err := json.Unmarshal(body, &req); err != nil {
-		c.Status(400).Json(map[string]string{"error": "invalid json"})
+		c.Status(400).Json(jsonErrorResp{Error: "invalid json"})
 		return
 	}
 
@@ -373,7 +373,7 @@ var MCPMessageHandler = func(c *ksmux.Context) {
 var MCPRPCHandler = func(c *ksmux.Context) {
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil || len(body) == 0 {
-		c.Status(400).Json(map[string]string{"error": "empty request body"})
+		c.Status(400).Json(jsonErrorResp{Error: "empty request body"})
 		return
 	}
 

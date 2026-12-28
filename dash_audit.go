@@ -238,11 +238,38 @@ func getContextUser(c *ksmux.Context) string {
 	return "admin"
 }
 
+type auditErrorResp struct {
+	Error string          `json:"error"`
+	Items []AuditItemView `json:"items"`
+}
+
+type auditListResp struct {
+	Success bool            `json:"success"`
+	Table   string          `json:"table"`
+	Count   int             `json:"count"`
+	Items   []AuditItemView `json:"items"`
+}
+
+type auditRollbackResp struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+	Table   string `json:"table"`
+	Record  string `json:"record"`
+}
+
+type auditPruneResp struct {
+	Success bool   `json:"success"`
+	Deleted int    `json:"deleted"`
+	Days    int    `json:"days"`
+	Table   string `json:"table"`
+	Message string `json:"message"`
+}
+
 // TableAuditGET retrieves timeline audit entries for a table or specific record
 var TableAuditGET = func(c *ksmux.Context) {
 	table := c.Param("table")
 	if table == "" {
-		c.Status(http.StatusBadRequest).Json(map[string]any{"error": "table parameter required"})
+		c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: "table parameter required"})
 		return
 	}
 
@@ -263,7 +290,7 @@ var TableAuditGET = func(c *ksmux.Context) {
 
 	rawAudits, err := builder.OrderBy("-id").Limit(limit).All()
 	if err != nil {
-		c.Status(500).Json(map[string]any{"error": err.Error(), "items": []any{}})
+		c.Status(500).Json(auditErrorResp{Error: err.Error(), Items: []AuditItemView{}})
 		return
 	}
 
@@ -294,11 +321,11 @@ var TableAuditGET = func(c *ksmux.Context) {
 		})
 	}
 
-	c.Json(map[string]any{
-		"success": true,
-		"table":   table,
-		"count":   len(items),
-		"items":   items,
+	c.Json(auditListResp{
+		Success: true,
+		Table:   table,
+		Count:   len(items),
+		Items:   items,
 	})
 }
 
@@ -306,13 +333,13 @@ var TableAuditGET = func(c *ksmux.Context) {
 var AuditRollbackPOST = func(c *ksmux.Context) {
 	body := c.BodyJson()
 	if body == nil {
-		c.Status(http.StatusBadRequest).Json(map[string]any{"error": "empty JSON payload"})
+		c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: "empty JSON payload"})
 		return
 	}
 
 	auditIdVal, ok := body["audit_id"]
 	if !ok {
-		c.Status(http.StatusBadRequest).Json(map[string]any{"error": "audit_id required"})
+		c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: "audit_id required"})
 		return
 	}
 
@@ -329,7 +356,7 @@ var AuditRollbackPOST = func(c *ksmux.Context) {
 	}
 
 	if auditId == 0 {
-		c.Status(http.StatusBadRequest).Json(map[string]any{"error": "valid audit_id required"})
+		c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: "valid audit_id required"})
 		return
 	}
 
@@ -340,13 +367,13 @@ var AuditRollbackPOST = func(c *ksmux.Context) {
 
 	audit, err := Model[KormAudit]().Database(dbName).Where("id = ?", auditId).One()
 	if err != nil {
-		c.Status(http.StatusNotFound).Json(map[string]any{"error": "audit entry not found"})
+		c.Status(http.StatusNotFound).Json(jsonErrorResp{Error: "audit entry not found"})
 		return
 	}
 
 	t, err := GetMemoryTable(audit.TableName, dbName)
 	if err != nil {
-		c.Status(http.StatusNotFound).Json(map[string]any{"error": "table not found in memory"})
+		c.Status(http.StatusNotFound).Json(jsonErrorResp{Error: "table not found in memory"})
 		return
 	}
 
@@ -361,7 +388,7 @@ var AuditRollbackPOST = func(c *ksmux.Context) {
 	case "update", "rollback":
 		var oldMap map[string]any
 		if audit.OldValues == "" || json.Unmarshal([]byte(audit.OldValues), &oldMap) != nil || len(oldMap) == 0 {
-			c.Status(http.StatusBadRequest).Json(map[string]any{"error": "no previous values available to rollback"})
+			c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: "no previous values available to rollback"})
 			return
 		}
 
@@ -380,7 +407,7 @@ var AuditRollbackPOST = func(c *ksmux.Context) {
 		if len(setParts) > 0 {
 			_, err := Table(audit.TableName).Database(dbName).Where(pkKey+" = ?", audit.RecordId).Set(strings.Join(setParts, ", "), values...)
 			if err != nil {
-				c.Status(500).Json(map[string]any{"error": "rollback failed: " + err.Error()})
+				c.Status(500).Json(jsonErrorResp{Error: "rollback failed: " + err.Error()})
 				return
 			}
 		}
@@ -390,13 +417,13 @@ var AuditRollbackPOST = func(c *ksmux.Context) {
 	case "delete":
 		var oldMap map[string]any
 		if audit.OldValues == "" || json.Unmarshal([]byte(audit.OldValues), &oldMap) != nil || len(oldMap) == 0 {
-			c.Status(http.StatusBadRequest).Json(map[string]any{"error": "no deleted snapshot available to restore"})
+			c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: "no deleted snapshot available to restore"})
 			return
 		}
 
 		_, err := Table(audit.TableName).Database(dbName).Insert(oldMap)
 		if err != nil {
-			c.Status(500).Json(map[string]any{"error": "failed to restore deleted row: " + err.Error()})
+			c.Status(500).Json(jsonErrorResp{Error: "failed to restore deleted row: " + err.Error()})
 			return
 		}
 
@@ -406,22 +433,22 @@ var AuditRollbackPOST = func(c *ksmux.Context) {
 		current, _ := Table(audit.TableName).Database(dbName).Where(pkKey+" = ?", audit.RecordId).One()
 		_, err := Table(audit.TableName).Database(dbName).Where(pkKey+" = ?", audit.RecordId).Delete()
 		if err != nil {
-			c.Status(500).Json(map[string]any{"error": "failed to remove inserted row: " + err.Error()})
+			c.Status(500).Json(jsonErrorResp{Error: "failed to remove inserted row: " + err.Error()})
 			return
 		}
 
 		RecordAudit(dbName, audit.TableName, audit.RecordId, "rollback", current, nil, username)
 
 	default:
-		c.Status(http.StatusBadRequest).Json(map[string]any{"error": "unsupported action for rollback"})
+		c.Status(http.StatusBadRequest).Json(jsonErrorResp{Error: "unsupported action for rollback"})
 		return
 	}
 
-	c.Json(map[string]any{
-		"success": true,
-		"message": fmt.Sprintf("Successfully rolled back %s on row #%s", audit.Action, audit.RecordId),
-		"table":   audit.TableName,
-		"record":  audit.RecordId,
+	c.Json(auditRollbackResp{
+		Success: true,
+		Message: fmt.Sprintf("Successfully rolled back %s on row #%s", audit.Action, audit.RecordId),
+		Table:   audit.TableName,
+		Record:  audit.RecordId,
 	})
 }
 
@@ -449,15 +476,15 @@ var TableAuditPrunePOST = func(c *ksmux.Context) {
 
 	affected, err := PruneAuditLogs(dbName, table, days)
 	if err != nil {
-		c.Status(500).Json(map[string]any{"error": err.Error()})
+		c.Status(500).Json(jsonErrorResp{Error: err.Error()})
 		return
 	}
 
-	c.Json(map[string]any{
-		"success": true,
-		"deleted": affected,
-		"days":    days,
-		"table":   table,
-		"message": fmt.Sprintf("Pruned %d audit logs older than %d days", affected, days),
+	c.Json(auditPruneResp{
+		Success: true,
+		Deleted: affected,
+		Days:    days,
+		Table:   table,
+		Message: fmt.Sprintf("Pruned %d audit logs older than %d days", affected, days),
 	})
 }
